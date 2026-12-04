@@ -224,7 +224,7 @@ def build_embedding_inputs_from_test_info(
     images = [asset.pil_image for asset in image_assets]
     embeds = test_info.convert_assets_to_embeddings(image_assets)
     if test_info.dtype != "auto":
-        dtype = getattr(torch, test_info.dtype)  # type: ignore
+        dtype = getattr(torch, test_info.dtype)
         embeds = [e.to(dtype=dtype) for e in embeds]
     assert len(images) == len(model_prompts)
 
@@ -323,10 +323,7 @@ def build_audio_inputs_from_test_info(
         test_info.audio_idx_to_prompt,
         test_info.prompt_formatter,
     )
-    resampler = AudioResampler(
-        target_sr=16000,
-        method="librosa",
-    )
+    resampler = AudioResampler(target_sr=16000)
     audios = [asset.audio_and_sample_rate for asset in audio_assets]
     resampled_audios = [
         (

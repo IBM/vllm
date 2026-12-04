@@ -6,12 +6,18 @@ import signal
 import subprocess
 import time
 from types import TracebackType
+from typing import Self
 
 import requests
-from typing_extensions import Self
 
 
 class ServerProcess:
+    VLLM_RESET_CACHE_ENDPOINTS = [
+        "/reset_prefix_cache",
+        "/reset_mm_cache",
+        "/reset_encoder_cache",
+    ]
+
     def __init__(
         self,
         server_cmd: list[str],
@@ -46,15 +52,18 @@ class ServerProcess:
             # Need `VLLM_SERVER_DEV_MODE=1` for `_reset_caches`
             env=os.environ | {"VLLM_SERVER_DEV_MODE": "1"},
         )
+        self._stopped = False
 
     def stop(self):
-        server_process = self._server_process
+        if self._stopped:
+            return
 
-        if server_process.poll() is None:
-            # In case only some processes have been terminated
-            with contextlib.suppress(ProcessLookupError):
-                # We need to kill both API Server and Engine processes
-                os.killpg(os.getpgid(server_process.pid), signal.SIGKILL)
+        server_process = self._server_process
+        # start_new_session makes the server PID the PGID, even after it exits.
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(server_process.pid, signal.SIGKILL)
+        server_process.wait()
+        self._stopped = True
 
     def run_subcommand(self, cmd: list[str]):
         return subprocess.run(
@@ -120,11 +129,9 @@ class ServerProcess:
             server_address = self._get_vllm_server_address()
             print(f"Resetting caches at {server_address}")
 
-            res = requests.post(f"{server_address}/reset_prefix_cache")
-            res.raise_for_status()
-
-            res = requests.post(f"{server_address}/reset_mm_cache")
-            res.raise_for_status()
+            for endpoint in self.VLLM_RESET_CACHE_ENDPOINTS:
+                res = requests.post(server_address + endpoint)
+                res.raise_for_status()
         elif server_cmd[0].endswith("infinity_emb"):
             if "--vector-disk-cache" in server_cmd:
                 raise NotImplementedError(

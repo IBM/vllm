@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from dataclasses import dataclass, field
 from typing import Generic, TypeVar
 
 import numpy as np
@@ -11,13 +10,13 @@ from PIL import Image
 
 from vllm.config.multimodal import (
     AudioDummyOptions,
-    BaseDummyOptions,
     ImageDummyOptions,
+    MultiModalDummyOptions,
     VideoDummyOptions,
 )
+from vllm.inputs import MultiModalDataDict
 from vllm.logger import init_logger
 
-from ..inputs import MultiModalDataDict
 from .context import BaseProcessingInfo
 
 _I = TypeVar("_I", bound=BaseProcessingInfo)
@@ -25,22 +24,8 @@ _I = TypeVar("_I", bound=BaseProcessingInfo)
 logger = init_logger(__name__)
 
 
-@dataclass
-class ProcessorInputs:
-    """
-    Represents the keyword arguments to
-    [`vllm.multimodal.processing.BaseMultiModalProcessor.apply`][].
-    """
-
-    prompt: str | list[int]
-    mm_data: MultiModalDataDict
-    hf_processor_mm_kwargs: Mapping[str, object] = field(default_factory=dict)
-    tokenization_kwargs: Mapping[str, object] = field(default_factory=dict)
-
-
 class BaseDummyInputsBuilder(ABC, Generic[_I]):
-    """
-    Abstract base class that constructs the dummy data to profile
+    """Abstract base class that constructs the dummy data to profile
     multi-modal models.
     """
 
@@ -51,9 +36,7 @@ class BaseDummyInputsBuilder(ABC, Generic[_I]):
 
     @abstractmethod
     def get_dummy_text(self, mm_counts: Mapping[str, int]) -> str:
-        """
-        Build the text input corresponding to `mm_counts`.
-        """
+        """Build the text input corresponding to `mm_counts`."""
         raise NotImplementedError
 
     @abstractmethod
@@ -61,10 +44,9 @@ class BaseDummyInputsBuilder(ABC, Generic[_I]):
         self,
         seq_len: int,
         mm_counts: Mapping[str, int],
-        mm_options: Mapping[str, BaseDummyOptions] | None = None,
+        mm_options: MultiModalDummyOptions,
     ) -> MultiModalDataDict:
-        """
-        Build the multimodal input which, after processing, results in
+        """Build the multimodal input which, after processing, results in
         the maximum possible number of placeholder tokens.
 
         Args:
@@ -74,36 +56,9 @@ class BaseDummyInputsBuilder(ABC, Generic[_I]):
                        If None, use model defaults for backward compatibility.
                        If provided, models can use these to customize dummy
                        data generation.
+
         """
         raise NotImplementedError
-
-    def get_dummy_processor_inputs(
-        self,
-        seq_len: int,
-        mm_counts: Mapping[str, int],
-        mm_options: Mapping[str, BaseDummyOptions] | None = None,
-    ) -> ProcessorInputs:
-        """
-        Build the input which, after processing, results in
-        the maximum possible number of placeholder tokens.
-
-        Args:
-            seq_len: Sequence length
-            mm_counts: Count of items per modality
-            mm_options: Configurable options per modality (optional)
-        """
-        dummy_text = self.get_dummy_text(mm_counts)
-
-        # Use the unified function for both legacy and configurable cases
-        dummy_mm_data = self.get_dummy_mm_data(seq_len, mm_counts, mm_options)
-
-        tokenization_kwargs = {"truncation": False}
-
-        return ProcessorInputs(
-            prompt=dummy_text,
-            mm_data=dummy_mm_data,
-            tokenization_kwargs=tokenization_kwargs,
-        )
 
     def _get_dummy_audios(
         self,
@@ -197,5 +152,5 @@ class BaseDummyInputsBuilder(ABC, Generic[_I]):
                         height,
                     )
                 height = min(height, overrides.height)
-        video = np.full((num_frames, width, height, 3), 255, dtype=np.uint8)
+        video = np.full((num_frames, height, width, 3), 255, dtype=np.uint8)
         return [video] * num_videos

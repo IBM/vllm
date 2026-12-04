@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import functools
+import inspect
+
 import torch
 import torch.nn as nn
 
@@ -19,9 +22,15 @@ op_registry: dict[str, type["CustomOp"] | type["PluggableLayer"]] = {}
 op_registry_oot: dict[str, type["CustomOp"] | type["PluggableLayer"]] = {}
 
 
+def maybe_get_oot_by_class(class_type: type) -> type:
+    class_name = class_type.__name__
+    if class_name in op_registry_oot:
+        return op_registry_oot[class_name]
+    return class_type
+
+
 class PluggableLayer(nn.Module):
-    """
-    Base class for pluggable layers.
+    """Base class for pluggable layers.
 
     A PluggableLayer is a *module-composing* abstraction: it may instantiate other
     ``torch.nn.Module`` objects as sub-layers, and its functionality depends on
@@ -91,8 +100,7 @@ class PluggableLayer(nn.Module):
 
 
 class CustomOp(nn.Module):
-    """
-    Base class for custom ops.
+    """Base class for custom ops.
     Dispatches the forward method to the appropriate backend.
     """
 
@@ -197,17 +205,16 @@ class CustomOp(nn.Module):
             return self.forward_cuda
 
     def maybe_compile(self, fn, *, enable: bool = True):
-        """
-        Compile fn if compilation enabled.
+        """Compile fn if compilation enabled.
         Useful for CustomOp instances called from within a torch custom op,
         meaning the forward call is hidden from the model-level torch.compile.
 
         NOTE: this does not enable fusion across ops, so opaque custom ops
         should still be unwrapped wherever possible.
         """
-        # Do not compile if compilation disabled
         from vllm.config.compilation import CompilationMode
 
+        # Do not compile if compilation disabled
         if not enable:
             return fn
 
@@ -220,14 +227,42 @@ class CustomOp(nn.Module):
         if compilation_config.backend == "eager":
             return fn
 
+        compile_options = maybe_disable_graph_partition(
+            current_platform.simple_compile_backend
+        )
+        backend = current_platform.simple_compile_backend
+
+        dynamic_arg_dims = getattr(self.__class__, "_dynamic_arg_dims", None)
+        if dynamic_arg_dims is not None:
+            compiled_fn = torch.compile(
+                fn,
+                dynamic=False,
+                backend=backend,
+                options=compile_options,
+            )
+            sig = inspect.signature(fn)
+
+            @functools.wraps(fn)
+            def wrapper(*args, **kwargs):
+                bound = sig.bind(*args, **kwargs)
+                bound.apply_defaults()
+                for name, dims in dynamic_arg_dims.items():
+                    arg = bound.arguments.get(name)
+                    if arg is not None and isinstance(arg, torch.Tensor):
+                        dims_list = [dims] if isinstance(dims, int) else dims
+                        for d in dims_list:
+                            real_d = arg.ndim + d if d < 0 else d
+                            torch._dynamo.mark_dynamic(arg, real_d)
+                return compiled_fn(*args, **kwargs)
+
+            return wrapper
+
         # dynamic=True to avoid recompilations
         return torch.compile(
             fn,
             dynamic=True,
-            backend=current_platform.simple_compile_backend,
-            options=maybe_disable_graph_partition(
-                current_platform.simple_compile_backend
-            ),
+            backend=backend,
+            options=compile_options,
         )
 
     @classmethod
@@ -246,14 +281,17 @@ class CustomOp(nn.Module):
 
         enabled = f"+{cls.name}" in custom_ops
         disabled = f"-{cls.name}" in custom_ops
-        assert not (enabled and disabled), f"Cannot enable and disable {cls.name}"
+        if enabled and disabled:
+            raise ValueError(
+                "custom_ops cannot both enable and disable the same operation: "
+                f"{cls.name}. Remove either the '+' or '-' directive"
+            )
 
         return (CustomOp.default_on() or enabled) and not disabled
 
     @staticmethod
     def default_on() -> bool:
-        """
-        Behavior controlled by `CompilationConfig.custom_ops`: On by default if
+        """Behavior controlled by `CompilationConfig.custom_ops`: On by default if
         'all', off by default if 'none'.
         When PyTorch Inductor is used, 'none' is the default value,
         otherwise 'all'.
@@ -261,16 +299,24 @@ class CustomOp(nn.Module):
         compilation_config = get_cached_compilation_config()
         count_none = compilation_config.custom_ops.count("none")
         count_all = compilation_config.custom_ops.count("all")
-        assert count_none + count_all == 1
+        if count_none + count_all != 1:
+            raise ValueError(
+                "custom_ops must contain exactly one base mode: 'all' or 'none'"
+            )
 
         return not count_none > 0 or count_all > 0
 
     # Decorator to register custom ops.
     @classmethod
-    def register(cls, name: str):
+    def register(
+        cls,
+        name: str,
+        dynamic_arg_dims: dict[str, int | list[int]] | None = None,
+    ):
         def decorator(op_cls):
             assert name not in op_registry, f"Duplicate op name: {name}"
             op_cls.name = name
+            op_cls._dynamic_arg_dims = dynamic_arg_dims
             op_registry[name] = op_cls
             return op_cls
 

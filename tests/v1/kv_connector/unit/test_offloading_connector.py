@@ -1,722 +1,948 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import copy
-from collections.abc import Iterable, Iterator
-from dataclasses import dataclass
-from typing import Any
-from unittest.mock import MagicMock
+import socket
+import threading
+import time
 
+import msgspec
+import msgspec.msgpack
+import prometheus_client
 import pytest
-import torch
+import zmq
+from tqdm import tqdm
 
-from vllm import SamplingParams
-from vllm.config import KVTransferConfig, VllmConfig
-from vllm.distributed.kv_events import BlockRemoved, BlockStored
-from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
-    OffloadingConnector,
-    OffloadingConnectorMetadata,
+from vllm import LLM, SamplingParams, TokensPrompt
+from vllm.config import KVEventsConfig, KVTransferConfig
+from vllm.distributed.kv_events import BlockStored, KVEventBatch
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
+    OffloadingConnectorWorker,
 )
-from vllm.forward_context import ForwardContext
-from vllm.utils.hashing import sha256
-from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
-from vllm.v1.core.kv_cache_utils import (
-    BlockHash,
-    get_request_block_hasher,
-    init_none_hash,
-)
-from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.kv_cache_interface import KVCacheConfig
-from vllm.v1.kv_offload.abstract import (
-    LoadStoreSpec,
-    OffloadingEvent,
-    OffloadingManager,
-    PrepareStoreOutput,
-)
-from vllm.v1.kv_offload.mediums import GPULoadStoreSpec
-from vllm.v1.kv_offload.spec import OffloadingSpec
-from vllm.v1.kv_offload.worker.worker import (
-    OffloadingHandler,
-    TransferResult,
-    TransferSpec,
-)
-from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, KVConnectorOutput
-from vllm.v1.request import Request
+from vllm.platforms import current_platform
+from vllm.utils.math_utils import cdiv
+from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
+from vllm.v1.metrics.reader import Gauge
 
-from .utils import (
-    EOS_TOKEN_ID,
-    create_model_runner_output,
-    create_scheduler,
-    create_vllm_config,
-)
+# The offloaded block size must stay a whole number of GPU blocks.
+CPU_BLOCK_SIZES: int
+if current_platform.is_xpu():
+    CPU_BLOCK_SIZES = 64
+elif current_platform.is_rocm():
+    # ROCM_AITER_UNIFIED_ATTN prefers 64-token GPU blocks, so 192 covers both that
+    # and the 16-token default.
+    CPU_BLOCK_SIZES = 192
+else:
+    # A multiple of the 64-token default (and of any smaller backend-preferred
+    # size such as 16 or 32).
+    CPU_BLOCK_SIZES = 192
 
+_ATTN_BACKENDS: list[str] = []
+if current_platform.is_cuda():
+    _ATTN_BACKENDS = ["FLASH_ATTN", "FLASHINFER", "TRITON_ATTN"]
+elif current_platform.is_rocm():
+    from vllm._aiter_ops import is_aiter_found_and_supported
 
-class MockLoadStoreSpec(LoadStoreSpec):
-    def __init__(self, block_hashes: Iterable[BlockHash]):
-        self.block_hashes: list[BlockHash] = list(block_hashes)
+    _ATTN_BACKENDS = ["TRITON_ATTN"]
+    if is_aiter_found_and_supported():
+        _ATTN_BACKENDS.append("ROCM_AITER_UNIFIED_ATTN")
+elif current_platform.is_xpu():
+    _ATTN_BACKENDS = ["FLASH_ATTN", "TRITON_ATTN"]
 
-    @staticmethod
-    def medium() -> str:
-        return "Mock"
+# (model, attn_backend | None, block_size | None, uses_hma)
+#
+# - Llama: tested with each attention backend and a custom block_size.
+# - Gemma-3: HMA (sliding window + full attention), default backend.
+# - Mamba-130m: HMA (attention-free, acts like sliding_window=1),
+#   default backend.  Prefix caching must be force-enabled.
+# - Falcon-H1-0.5B-Instruct: HMA (parallel SSM/attention in every layer).
+#   After page-size unification the mamba and attention groups have
+#   different block sizes.
+MODEL_PARAMS: list[tuple[str, str | None, int | None, bool]] = [
+    ("meta-llama/Llama-3.2-1B-Instruct", backend, CPU_BLOCK_SIZES, False)
+    for backend in _ATTN_BACKENDS
+]
+if current_platform.is_cuda_alike():
+    MODEL_PARAMS += [
+        ("google/gemma-3-1b-it", None, CPU_BLOCK_SIZES, True),
+        ("state-spaces/mamba-130m-hf", None, CPU_BLOCK_SIZES, True),
+        # Falcon-H1: parallel hybrid (every layer has both attention and SSM).
+        # The mamba and attention groups end up with different GPU block sizes
+        # after page-size unification, so we leave cpu_block_size=None
+        # (blocks_per_chunk stays 1).
+        ("tiiuae/Falcon-H1-0.5B-Instruct", None, None, True),
+    ]
 
-    def __repr__(self) -> str:
-        return repr(self.block_hashes)
+# Maximum time (seconds) to wait for the async CPU offload transfer
+# to complete before giving up.
+_RESET_CACHE_TIMEOUT = 30 if current_platform.is_rocm() else 10
 
+# ZMQ poll timeout (ms) for the first event.
+_FIRST_EVENT_POLL_MS = 10_000 if current_platform.is_rocm() else 1000
 
-class MockOffloadingHandler(OffloadingHandler):
-    def __init__(self):
-        self.transfer_specs: dict[int, TransferSpec] = {}
-        self.completed_transfers: list[TransferResult] = []
-        self.waiting_jobs: set[int] = set()
-        self.completed_jobs: list[int] = []
-        self.flushed_jobs: set[int] = set()
-
-    def get_finished(self) -> list[TransferResult]:
-        finished = self.completed_transfers
-        self.completed_transfers = []
-        return finished
-
-    def transfer_async(self, job_id: int, spec: TransferSpec) -> bool:
-        self.transfer_specs[job_id] = spec
-        self.waiting_jobs.add(job_id)
-        return True
-
-    def complete_jobs(self, job_ids: set[int]) -> None:
-        for job_id in job_ids:
-            if job_id in self.waiting_jobs:
-                self.waiting_jobs.remove(job_id)
-                self.completed_jobs.append(job_id)
-                self.completed_transfers.append((job_id, True))
-
-    def wait(self, job_ids: set[int]) -> None:
-        self.flushed_jobs |= job_ids
-        self.complete_jobs(job_ids)
+# Hard ceiling (seconds) on how long get_new_cpu_stored_events may loop,
+# to prevent hangs if non-CPU events keep arriving indefinitely.
+_EVENT_DRAIN_TIMEOUT = 60
 
 
-class MockOffloadingSpec(OffloadingSpec):
-    def __init__(self, vllm_config: VllmConfig, kv_cache_config: KVCacheConfig):
-        super().__init__(vllm_config, kv_cache_config)
+class MockSubscriber:
+    """Helper class to receive and verify published events."""
 
-        self.manager = MagicMock(spec=OffloadingManager)
-        self.manager.lookup.return_value = 0
-        self.manager.prepare_load = lambda block_hashes: (
-            MockLoadStoreSpec(block_hashes)
-        )
-        self.handler = MockOffloadingHandler()
-
-    def get_manager(self) -> OffloadingManager:
-        return self.manager
-
-    def get_handlers(
-        self, _, __
-    ) -> Iterator[tuple[type[LoadStoreSpec], type[LoadStoreSpec], OffloadingHandler]]:
-        yield GPULoadStoreSpec, MockLoadStoreSpec, self.handler
-        yield MockLoadStoreSpec, GPULoadStoreSpec, self.handler
-
-    def complete_transfers(self):
-        self.handler.complete_jobs(self.handler.waiting_jobs.copy())
-
-    def get_completed_transfers(self) -> list[TransferSpec]:
-        specs = [
-            self.handler.transfer_specs[job_id]
-            for job_id in self.handler.completed_jobs
-        ]
-        self.handler.completed_jobs.clear()
-        return specs
-
-    def get_flushed_transfers(self):
-        specs = [
-            self.handler.transfer_specs[job_id] for job_id in self.handler.flushed_jobs
-        ]
-        self.handler.flushed_jobs.clear()
-        return specs
-
-
-@dataclass
-class TransferSummary:
-    gpu_block_indices: list[int]
-    offload_addresses: list[Any]
-
-
-class RequestRunner:
     def __init__(
-        self, offloaded_block_size: int, gpu_block_size: int, num_gpu_blocks: int
+        self,
+        endpoint: str,
+        topic: str,
     ):
-        self.offloaded_block_size: int = offloaded_block_size
-        self.gpu_block_size: int = gpu_block_size
-        self.num_gpu_blocks: int = num_gpu_blocks
+        self.ctx = zmq.Context.instance()
+        self.topic_bytes = topic.encode("utf-8")
 
-        self.req_id: int = -1
+        # Set up subscriber socket
+        self.sub = self.ctx.socket(zmq.SUB)
+        self.sub.setsockopt(zmq.SUBSCRIBE, self.topic_bytes)
+        self.sub.connect(endpoint)
 
-        vllm_config = create_vllm_config(
-            block_size=gpu_block_size, max_num_batched_tokens=1000
+        self.decoder = msgspec.msgpack.Decoder(type=KVEventBatch)
+
+    def get_new_cpu_stored_events(self) -> list[BlockStored]:
+        cpu_stored_events: list[BlockStored] = []
+
+        poller = zmq.Poller()
+        poller.register(self.sub, zmq.POLLIN)
+
+        poll_ms = _FIRST_EVENT_POLL_MS
+        deadline = time.monotonic() + _EVENT_DRAIN_TIMEOUT
+        while time.monotonic() < deadline:
+            events = dict(poller.poll(poll_ms))
+
+            if events.get(self.sub) != zmq.POLLIN:
+                return cpu_stored_events
+
+            topic_bytes, _, payload = self.sub.recv_multipart()
+
+            assert topic_bytes == self.topic_bytes
+
+            event_batch = self.decoder.decode(payload)
+            assert isinstance(event_batch, KVEventBatch)
+            for event in event_batch.events:
+                if isinstance(event, BlockStored) and event.medium == "CPU":
+                    cpu_stored_events.append(event)
+                    poll_ms = 100
+
+        return cpu_stored_events
+
+    def close(self):
+        """Clean up resources."""
+        self.sub.close()
+
+
+def _wait_for_prefix_cache_reset(llm: LLM, reset_connector: bool = False) -> None:
+    """Wait for async offload transfers to finish so prefix cache can reset.
+
+    The GPU-to-CPU offload runs on a CUDA stream asynchronously. While blocks
+    are still held by the offload worker, ``reset_prefix_cache`` returns
+    ``False``. Between retries we send a dummy single-token prefill to force
+    the engine to step, which polls the worker for completed transfers and
+    frees GPU blocks.
+    """
+    _dummy_params = SamplingParams(max_tokens=1)
+    deadline = time.monotonic() + _RESET_CACHE_TIMEOUT
+    while not llm.reset_prefix_cache(reset_connector=reset_connector):
+        if time.monotonic() > deadline:
+            raise TimeoutError(
+                "reset_prefix_cache did not succeed within "
+                f"{_RESET_CACHE_TIMEOUT}s - async offload may be stuck"
+            )
+        # Force an engine step so the scheduler polls get_finished()
+        # and releases GPU blocks held by in-flight async stores.
+        llm.generate(
+            [TokensPrompt(prompt_token_ids=[0])],
+            _dummy_params,
+            use_tqdm=False,
         )
-        vllm_config.kv_transfer_config = KVTransferConfig(
+
+
+def _latency_test(llm: LLM, subscriber: MockSubscriber | None):
+    # TODO: Reintroduce latency test on ROCm once MRV2 supports cross
+    # layer KV Cache. See https://github.com/vllm-project/vllm/pull/45947
+    if current_platform.is_rocm():
+        return
+    sampling_params = SamplingParams(max_tokens=1)
+
+    num_times_cpu_better_than_cold = 0
+    num_tests = 10
+    total_cold_time = 0.0
+    total_gpu_hit_time = 0.0
+    total_cpu_hit_time = 0.0
+    max_model_len = llm.llm_engine.vllm_config.model_config.max_model_len
+    # Use a long prompt that fits within the model's context window.
+    prompt_len = min(10001, max_model_len - 1)
+    prompt_token_ids = [0] * prompt_len
+    for i in tqdm(range(num_tests), desc="Running tests"):
+        prompt_token_ids[0] = i
+        prompts = [TokensPrompt(prompt_token_ids=prompt_token_ids)]
+
+        # run generation - this should trigger saving KV cache
+        start_time = time.time()
+        llm.generate(prompts, sampling_params, use_tqdm=False)
+        cold_time = time.time() - start_time
+        total_cold_time += cold_time
+
+        # run generation again - should hit the GPU prefix cache
+        start_time = time.time()
+        llm.generate(prompts, sampling_params, use_tqdm=False)
+        gpu_hit_time = time.time() - start_time
+        total_gpu_hit_time += gpu_hit_time
+
+        # Wait for the async CPU offload to finish, then reset prefix cache
+        # so the next generate() must reload from CPU rather than GPU.
+        _wait_for_prefix_cache_reset(llm)
+
+        # Verify CPU stored events arrived (offload is done before we
+        # attempt to load from CPU).
+        if subscriber is not None:
+            assert subscriber.get_new_cpu_stored_events(), (
+                f"No CPU stored events received on iteration {i}; "
+                "async offload may not have completed in time"
+            )
+
+        # run generation again - this should trigger loading from CPU
+        start_time = time.time()
+        llm.generate(prompts, sampling_params, use_tqdm=False)
+        cpu_hit_time = time.time() - start_time
+        total_cpu_hit_time += cpu_hit_time
+
+        if cpu_hit_time < cold_time:
+            num_times_cpu_better_than_cold += 1
+
+    print("Average times:")
+    print(f"    Cold: {total_cold_time * 1000 / num_tests:.2f}ms")
+    print(f"    GPU hit: {total_gpu_hit_time * 1000 / num_tests:.2f}ms")
+    print(f"    CPU hit: {total_cpu_hit_time * 1000 / num_tests:.2f}ms")
+
+    assert num_times_cpu_better_than_cold >= 0.8 * num_tests
+
+
+def _accuracy_test(llm: LLM, subscriber: MockSubscriber | None):
+    sampling_params = SamplingParams(max_tokens=1)
+    extra_config = (
+        llm.llm_engine.vllm_config.kv_transfer_config.kv_connector_extra_config
+    )
+    cpu_block_size = extra_config.get("block_size")
+    if cpu_block_size is None:
+        # No custom offloaded block_size: offloaded blocks match GPU blocks.
+        # Use the hash block_size (cache_config.block_size) for alignment.
+        cpu_block_size = llm.llm_engine.vllm_config.cache_config.block_size
+
+    if subscriber is not None:
+        subscriber.get_new_cpu_stored_events()
+
+    # Align the reusable prefix; the final token must be recomputed for logits.
+    tokenizer = llm.get_tokenizer()
+    prompt_token_ids = tokenizer.encode("Let's count to 10. One, two, three, four,")
+    reusable_prefix = prompt_token_ids[:-1]
+    final_token = prompt_token_ids[-1:]
+
+    [padding_token_id] = tokenizer.encode(".", add_special_tokens=False)
+    padding = [padding_token_id] * (-len(reusable_prefix) % cpu_block_size)
+    insert_at = int(reusable_prefix[0] == tokenizer.bos_token_id)
+    reusable_prefix[insert_at:insert_at] = padding
+    assert len(reusable_prefix) % cpu_block_size == 0
+
+    prompt = TokensPrompt(
+        prompt_token_ids=reusable_prefix + final_token,
+    )
+
+    # Seed the CPU cache with the prompt.
+    llm.generate(prompt, sampling_params, use_tqdm=False)
+
+    if subscriber is not None:
+        assert subscriber.get_new_cpu_stored_events()
+
+    test_count = 20
+    results = llm.generate([prompt] * test_count, sampling_params, use_tqdm=False)
+    success_count = sum(1 for r in results if r.outputs[0].text == " five")
+    assert success_count >= 0.5 * test_count
+
+
+@pytest.mark.parametrize("model, attn_backend, cpu_block_size, uses_hma", MODEL_PARAMS)
+def test_cpu_offloading(
+    model: str,
+    attn_backend: str | None,
+    cpu_block_size: int | None,
+    uses_hma: bool,
+) -> None:
+    """Tests OffloadingConnector with CPUOffloadingSpec."""
+    # configure OffloadingConnector (spec_name=CPUOffloadingSpec by default)
+    extra_config: dict = {"cpu_bytes_to_use": 500 << 20}
+    if cpu_block_size is not None:
+        extra_config["block_size"] = cpu_block_size
+    kv_transfer_config = KVTransferConfig(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config=extra_config,
+    )
+
+    subscriber: MockSubscriber | None = None
+    port: int
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("0.0.0.0", 0))
+        port = s.getsockname()[1]
+
+    events_endpoint = f"tcp://*:{port}"
+    kv_events_config = KVEventsConfig(
+        enable_kv_cache_events=True,
+        publisher="zmq",
+        endpoint=events_endpoint,
+        topic="test",
+    )
+
+    # Attention-free / hybrid models disable prefix caching by default
+    # (ModelConfig.is_prefix_caching_supported returns False).  Without it,
+    # mamba_block_size falls back to max_model_len, making GPU blocks too
+    # large for any reasonable offloaded block_size.  Force-enable it.
+    force_prefix_caching = uses_hma
+
+    llm = LLM(
+        model=model,
+        max_model_len=4096,
+        gpu_memory_utilization=0.5,
+        kv_events_config=kv_events_config,
+        kv_transfer_config=kv_transfer_config,
+        **({"attention_config": {"backend": attn_backend}} if attn_backend else {}),
+        # Keep HMA explicitly enabled for HMA model coverage.
+        **({"disable_hybrid_kv_cache_manager": False} if uses_hma else {}),
+        **({"enable_prefix_caching": True} if force_prefix_caching else {}),
+        # ROCm: batch size 1 to reduce variability
+        **({"max_num_seqs": 1} if current_platform.is_rocm() else {}),
+    )
+
+    events_endpoint = events_endpoint.replace("*", "127.0.0.1")
+    subscriber = MockSubscriber(events_endpoint, topic=kv_events_config.topic)
+
+    try:
+        _latency_test(llm, subscriber)
+        _accuracy_test(llm, subscriber)
+    finally:
+        if subscriber is not None:
+            subscriber.close()
+        del llm
+
+
+def _sliding_window_partial_chunk_test(llm: LLM) -> None:
+    vllm_config = llm.llm_engine.vllm_config
+    extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
+    assert extra_config["store_threshold"] == 2
+    blocks_per_chunk = extra_config["blocks_per_chunk"]
+    block_size = vllm_config.cache_config.block_size
+    model_config = vllm_config.model_config
+    window = model_config.get_sliding_window()
+    assert window is not None
+    window_blocks = cdiv(window - 1, block_size)
+    assert window_blocks % blocks_per_chunk == 0
+    # Leaves blocks_per_chunk - 1 null sliding-window blocks in B's chunk 0.
+    hit_blocks = window_blocks + blocks_per_chunk - 1
+    vocab_size = model_config.get_vocab_size()
+
+    def token_ids(n: int, seed: int) -> list[int]:
+        return [10 + (seed + 37 * i) % (vocab_size - 10) for i in range(n)]
+
+    prompt_a = token_ids(hit_blocks * block_size + 4, seed=0)
+    prompt_b = prompt_a + [prompt_a[0]]
+    prompt_c = prompt_a[: window_blocks * block_size] + token_ids(40, seed=1)
+    one_token = SamplingParams(max_tokens=1)
+    greedy = SamplingParams(max_tokens=8, temperature=0.0, logprobs=5)
+
+    llm.generate(TokensPrompt(prompt_token_ids=prompt_a), one_token, use_tqdm=False)
+    [out_b] = llm.generate(
+        TokensPrompt(prompt_token_ids=prompt_b), one_token, use_tqdm=False
+    )
+    assert out_b.num_cached_tokens == hit_blocks * block_size
+    _wait_for_prefix_cache_reset(llm)
+    [out_c] = llm.generate(
+        TokensPrompt(prompt_token_ids=prompt_c), greedy, use_tqdm=False
+    )
+
+    _wait_for_prefix_cache_reset(llm, reset_connector=True)
+    [cold_c] = llm.generate(
+        TokensPrompt(prompt_token_ids=prompt_c), greedy, use_tqdm=False
+    )
+
+    assert out_c.outputs[0].token_ids == cold_c.outputs[0].token_ids
+    logprobs = out_c.outputs[0].logprobs
+    cold_logprobs = cold_c.outputs[0].logprobs
+    assert logprobs is not None and cold_logprobs is not None
+    assert logprobs[0].keys() == cold_logprobs[0].keys()
+    for token_id, cold in cold_logprobs[0].items():
+        assert logprobs[0][token_id].logprob == pytest.approx(cold.logprob, abs=1e-2)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_cpu_offloading_sliding_window_partial_chunk() -> None:
+    """Tests offloaded chunks that span null sliding-window blocks."""
+    kv_transfer_config = KVTransferConfig(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "cpu_bytes_to_use": 500 << 20,
+            "blocks_per_chunk": 8,
+            "store_threshold": 2,
+        },
+    )
+    llm = LLM(
+        model="google/gemma-3-1b-it",
+        max_model_len=2048,
+        gpu_memory_utilization=0.5,
+        kv_transfer_config=kv_transfer_config,
+        disable_hybrid_kv_cache_manager=False,
+        enable_prefix_caching=True,
+    )
+    try:
+        _sliding_window_partial_chunk_test(llm)
+    finally:
+        del llm
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Requires CUDA or ROCm"
+)
+def test_cpu_offloading_metrics() -> None:
+    """Verify that offloading Prometheus metrics (new flat and deprecated
+    labeled) are emitted after stores and loads."""
+    extra_config: dict = {
+        "cpu_bytes_to_use": 500 << 20,
+        "block_size": CPU_BLOCK_SIZES,
+    }
+    kv_transfer_config = KVTransferConfig(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config=extra_config,
+    )
+
+    llm = LLM(
+        model="meta-llama/Llama-3.2-1B-Instruct",
+        max_model_len=4096,
+        gpu_memory_utilization=0.5,
+        kv_transfer_config=kv_transfer_config,
+        disable_log_stats=False,
+    )
+
+    try:
+        prompt_token_ids = list(range(500))
+
+        # First generate: cold run, triggers a store to CPU.
+        # Use max_tokens>1 so the request is still producing output
+        # tokens when the async store completes and stats get drained.
+        # (The LLMEngine only records stats on steps with request outputs.)
+        llm.generate(
+            [TokensPrompt(prompt_token_ids=prompt_token_ids)],
+            SamplingParams(max_tokens=10),
+            use_tqdm=False,
+        )
+
+        # Wait for the async offload to finish, then reset GPU prefix cache
+        # so the next generate must load from CPU.
+        _wait_for_prefix_cache_reset(llm)
+
+        # Second generate: triggers a load from CPU.
+        # Send a short filler alongside the load prompt so there's always
+        # a request producing output tokens when the load stats get drained
+        # (the LLMEngine only records stats on steps with request outputs).
+        filler = TokensPrompt(prompt_token_ids=[0])
+        llm.generate(
+            [filler, TokensPrompt(prompt_token_ids=prompt_token_ids)],
+            SamplingParams(max_tokens=50),
+            use_tqdm=False,
+        )
+
+        # Metric helpers.
+        registry = prometheus_client.REGISTRY
+
+        def _get_counter_value(
+            name: str, labels: dict[str, str] | None = None
+        ) -> float:
+            total = 0.0
+            for metric in registry.collect():
+                if metric.name == name:
+                    for sample in metric.samples:
+                        if sample.name != name + "_total":
+                            continue
+                        if labels and not all(
+                            sample.labels.get(k) == v for k, v in labels.items()
+                        ):
+                            continue
+                        total += sample.value
+            return total
+
+        def _get_histogram_count(
+            name: str, labels: dict[str, str] | None = None
+        ) -> float:
+            total = 0.0
+            for metric in registry.collect():
+                if metric.name == name:
+                    for sample in metric.samples:
+                        if sample.name != name + "_count":
+                            continue
+                        if labels and not all(
+                            sample.labels.get(k) == v for k, v in labels.items()
+                        ):
+                            continue
+                        total += sample.value
+            return total
+
+        # New flat counter metrics
+        store_bytes = _get_counter_value("vllm:kv_offload_store_bytes")
+        assert store_bytes > 0, f"Expected store_bytes > 0, got {store_bytes}"
+        load_bytes = _get_counter_value("vllm:kv_offload_load_bytes")
+        assert load_bytes > 0, f"Expected load_bytes > 0, got {load_bytes}"
+        store_time = _get_counter_value("vllm:kv_offload_store_time")
+        assert store_time > 0, f"Expected store_time > 0, got {store_time}"
+        load_time = _get_counter_value("vllm:kv_offload_load_time")
+        assert load_time > 0, f"Expected load_time > 0, got {load_time}"
+
+        # New flat histogram metrics
+        store_size_count = _get_histogram_count("vllm:kv_offload_store_size")
+        assert store_size_count > 0, (
+            f"Expected store_size histogram observations > 0, got {store_size_count}"
+        )
+        load_size_count = _get_histogram_count("vllm:kv_offload_load_size")
+        assert load_size_count > 0, (
+            f"Expected load_size histogram observations > 0, got {load_size_count}"
+        )
+
+        # Deprecated labeled metrics — verify per transfer_type label.
+        load_label = {"transfer_type": "CPU_to_GPU"}
+        store_label = {"transfer_type": "GPU_to_CPU"}
+
+        dep_load_bytes = _get_counter_value("vllm:kv_offload_total_bytes", load_label)
+        assert dep_load_bytes > 0, (
+            f"Expected deprecated load bytes > 0, got {dep_load_bytes}"
+        )
+        dep_store_bytes = _get_counter_value("vllm:kv_offload_total_bytes", store_label)
+        assert dep_store_bytes > 0, (
+            f"Expected deprecated store bytes > 0, got {dep_store_bytes}"
+        )
+        dep_load_time = _get_counter_value("vllm:kv_offload_total_time", load_label)
+        assert dep_load_time > 0, (
+            f"Expected deprecated load time > 0, got {dep_load_time}"
+        )
+        dep_store_time = _get_counter_value("vllm:kv_offload_total_time", store_label)
+        assert dep_store_time > 0, (
+            f"Expected deprecated store time > 0, got {dep_store_time}"
+        )
+        dep_load_size = _get_histogram_count("vllm:kv_offload_size", load_label)
+        assert dep_load_size > 0, (
+            f"Expected deprecated load size observations > 0, got {dep_load_size}"
+        )
+        dep_store_size = _get_histogram_count("vllm:kv_offload_size", store_label)
+        assert dep_store_size > 0, (
+            f"Expected deprecated store size observations > 0, got {dep_store_size}"
+        )
+
+        # Flat and deprecated metrics must be consistent (dual-write).
+        assert store_bytes == dep_store_bytes
+        assert load_bytes == dep_load_bytes
+        assert store_time == dep_store_time
+        assert load_time == dep_load_time
+        assert store_size_count == dep_store_size
+        assert load_size_count == dep_load_size
+    finally:
+        del llm
+
+
+@pytest.mark.parametrize("multiprocessing", [True, False])
+def test_sleep_keeps_offloaded_blocks_unless_reset(
+    monkeypatch: pytest.MonkeyPatch, multiprocessing: bool
+) -> None:
+    """A sleep that keeps the connector's cache serves the prompt from CPU
+    after the wake-up; a sleep that resets it does not."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", str(int(multiprocessing)))
+    kv_transfer_config = KVTransferConfig(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "cpu_bytes_to_use": 256 << 20,
+            "block_size": CPU_BLOCK_SIZES,
+        },
+    )
+    # A prefix of whole offloaded blocks, plus the token to recompute.
+    prefix = [100 + i for i in range(4 * CPU_BLOCK_SIZES)]
+    prompt = TokensPrompt(prompt_token_ids=prefix + [7])
+    sampling_params = SamplingParams(temperature=0, max_tokens=1)
+
+    # Synchronous scheduling leaves the last step's stores unsubmitted when
+    # generate() returns, so the sleep must finish them itself.
+    llm = LLM(
+        model="facebook/opt-125m",
+        max_model_len=2048,
+        gpu_memory_utilization=0.2,
+        enable_sleep_mode=True,
+        async_scheduling=False,
+        kv_transfer_config=kv_transfer_config,
+    )
+    try:
+        expected = llm.generate(prompt, sampling_params, use_tqdm=False)[0]
+        for reset_connector, num_cached in ((False, len(prefix)), (True, 0)):
+            llm.sleep(level=1, reset_connector=reset_connector)
+            llm.wake_up()
+            output = llm.generate(prompt, sampling_params, use_tqdm=False)[0]
+            assert output.num_cached_tokens == num_cached
+            assert output.outputs[0].token_ids == expected.outputs[0].token_ids
+    finally:
+        del llm
+
+
+def test_tiering_offloading() -> None:
+    """Tests OffloadingConnector with TieringOffloadingSpec."""
+    extra_config: dict = {
+        "cpu_bytes_to_use": 500 << 20,
+        "block_size": CPU_BLOCK_SIZES,
+        "spec_name": "TieringOffloadingSpec",
+        "secondary_tiers": [{"type": "example"}],
+    }
+    kv_transfer_config = KVTransferConfig(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config=extra_config,
+    )
+
+    port: int
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("0.0.0.0", 0))
+        port = s.getsockname()[1]
+    events_endpoint = f"tcp://*:{port}"
+    kv_events_config = KVEventsConfig(
+        enable_kv_cache_events=True,
+        publisher="zmq",
+        endpoint=events_endpoint,
+        topic="test",
+    )
+
+    llm = LLM(
+        model="meta-llama/Llama-3.2-1B-Instruct",
+        max_model_len=4096,
+        gpu_memory_utilization=0.5,
+        kv_events_config=kv_events_config,
+        kv_transfer_config=kv_transfer_config,
+    )
+    subscriber = MockSubscriber(
+        events_endpoint.replace("*", "127.0.0.1"),
+        topic=kv_events_config.topic,
+    )
+    try:
+        _latency_test(llm, subscriber)
+        _accuracy_test(llm, subscriber)
+    finally:
+        subscriber.close()
+        del llm
+
+
+def test_fs_tiering_offloading(tmp_path) -> None:
+    """Tests OffloadingConnector with TieringOffloadingSpec
+    + fs secondary tier."""
+    extra_config: dict = {
+        "cpu_bytes_to_use": 1 << 30,
+        "block_size": CPU_BLOCK_SIZES,
+        "spec_name": "TieringOffloadingSpec",
+        "secondary_tiers": [{"type": "fs", "root_dir": str(tmp_path)}],
+    }
+    kv_transfer_config = KVTransferConfig(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config=extra_config,
+    )
+
+    port: int
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("0.0.0.0", 0))
+        port = s.getsockname()[1]
+    events_endpoint = f"tcp://*:{port}"
+    kv_events_config = KVEventsConfig(
+        enable_kv_cache_events=True,
+        publisher="zmq",
+        endpoint=events_endpoint,
+        topic="test",
+    )
+
+    llm = LLM(
+        model="meta-llama/Llama-3.2-1B-Instruct",
+        max_model_len=4096,
+        gpu_memory_utilization=0.5,
+        kv_events_config=kv_events_config,
+        kv_transfer_config=kv_transfer_config,
+    )
+    subscriber = MockSubscriber(
+        events_endpoint.replace("*", "127.0.0.1"),
+        topic=kv_events_config.topic,
+    )
+    try:
+        _latency_test(llm, subscriber)
+        _accuracy_test(llm, subscriber)
+    finally:
+        subscriber.close()
+        del llm
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="HMA mamba-align CPU offload test requires CUDA or ROCm",
+)
+@pytest.mark.parametrize(
+    "model,block_size,tp_size",
+    [
+        # ("Qwen/Qwen3.6-35B-A3B", 1056, 2),
+        # ("tiiuae/falcon-mamba-7b", 16, 1),
+        # The chunk size must be a multiple of the GPU block size, which
+        # defaults to 64 tokens.
+        ("state-spaces/mamba-1.4b-hf", 64, 1),
+    ],
+)
+def test_mamba_cpu_offload_boundary(model: str, block_size: int, tp_size: int):
+    kv_transfer_config = KVTransferConfig(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "cpu_bytes_to_use": 4 << 30,
+            "block_size": block_size,
+        },
+    )
+    llm = LLM(
+        model=model,
+        max_model_len=block_size * 10,
+        gpu_memory_utilization=0.85,
+        tensor_parallel_size=tp_size,
+        kv_transfer_config=kv_transfer_config,
+        language_model_only=True,
+        enable_prefix_caching=True,
+        # Use lossless state storage so this exact-equality regression isolates
+        # offload boundary selection from low-precision Mamba checkpointing.
+        mamba_cache_dtype="float32",
+        mamba_ssm_cache_dtype="float32",
+        disable_hybrid_kv_cache_manager=False,
+    )
+
+    _PROMPT_SIZE: int = block_size * 2
+    # Cold prefill and offload-resume are not bit-exact (selective_scan_fn over
+    # the whole prompt vs selective_state_update for the recomputed token), so
+    # exact-text equality only holds while the rounding difference never flips a
+    # greedy argmax. Use a long, highly predictable prompt: it needs no "...."
+    # padding and keeps top-1 ahead of top-2 by >2.8 logprobs at every step.
+    _PROMPT_TEXT = (
+        "The cat sat on the mat. The cat sat on the mat. The cat sat on the mat. "
+        "The cat sat on the mat. The cat sat on the mat. The cat sat on the mat. "
+    )
+
+    # build prompt ids to match prompt_size
+    tokenizer = llm.get_tokenizer()
+    raw_ids: list[int] = tokenizer.encode(_PROMPT_TEXT)
+    while len(raw_ids) < _PROMPT_SIZE:
+        raw_ids = tokenizer.encode("....") + raw_ids
+    initial_ids: list[int] = raw_ids[:_PROMPT_SIZE]
+
+    sampling_params = SamplingParams(max_tokens=128, temperature=0, ignore_eos=True)
+
+    failures: list[str] = []
+
+    def _get_output_str(outputs):
+        return outputs[0].outputs[0].text
+
+    def _verify(llm, prompt, label: str):
+        cold_outputs = llm.generate([prompt], sampling_params, use_tqdm=False)
+        _wait_for_prefix_cache_reset(llm)
+        cpu_outputs = llm.generate([prompt], sampling_params, use_tqdm=False)
+
+        cold_text = _get_output_str(cold_outputs)
+        cpu_text = _get_output_str(cpu_outputs)
+        print(f"{label} : cold outputs\n{cold_text}")
+        print(f"{label} : cpu outputs\n{cpu_text}")
+
+        if cold_text != cpu_text:
+            failures.append(
+                f"{label}: mismatch\n  cold: {cold_text!r}\n  cpu:  {cpu_text!r}"
+            )
+
+    try:
+        # A cached Mamba entry is a point state. CPU cache stores are triggered
+        # at offload block boundaries. When the prompt is exactly at a boundary,
+        # CPU offload must not load that boundary's cached state because it already
+        # includes the last token that must be recomputed.
+        # This is fine for other attention types as we have all the necessary
+        # token KV values in the hit blocks.
+        prompt = TokensPrompt(prompt_token_ids=initial_ids)
+        _verify(llm, prompt, "block-boundary-prompt")
+
+        # Test for prompt token ids at non-block boundaries.
+        # Reuse is okay for this case.
+        prompt = TokensPrompt(prompt_token_ids=[0] + initial_ids)
+        _verify(llm, prompt, "block-mid-prompt")
+
+        assert not failures, "\n\n".join(failures)
+
+    finally:
+        del llm
+
+
+def _poll_until(condition, timeout_s: float, what: str) -> None:
+    deadline = time.monotonic() + timeout_s
+    while not condition():
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"timed out after {timeout_s} s waiting for {what}")
+        time.sleep(0.05)
+
+
+def _num_fs_tier_files(root_dir) -> int:
+    """Chunks the fs tier has finished writing."""
+    return sum(1 for _ in root_dir.rglob("*.bin"))
+
+
+def test_tiering_cache_reset_resumes_promotions_on_idle_engine(
+    tmp_path, monkeypatch
+) -> None:
+    """A cache reset that flushes in-flight stores holds promotions until the
+    workers report those stores. The engine must keep stepping to collect the
+    reports even with no request left, or secondary-tier hits stay misses."""
+    # The engine core and its worker run in this process, so the test can
+    # withhold the worker's reports and step the engine itself.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    reports_open = threading.Event()
+    reports_open.set()
+    build_worker_meta = OffloadingConnectorWorker.build_connector_worker_meta
+
+    def gated_worker_meta(self):
+        # Withheld reports accumulate until the gate opens.
+        return build_worker_meta(self) if reports_open.is_set() else None
+
+    monkeypatch.setattr(
+        OffloadingConnectorWorker, "build_connector_worker_meta", gated_worker_meta
+    )
+    held = threading.Event()
+    released = threading.Event()
+    reset_cache = TieringOffloadingManager.reset_cache
+    on_reset_flushed = TieringOffloadingManager.on_reset_flushed
+
+    def record_reset(self) -> None:
+        reset_cache(self)
+        held.set()
+
+    def record_flushed(self) -> None:
+        released.set()
+        on_reset_flushed(self)
+
+    monkeypatch.setattr(TieringOffloadingManager, "reset_cache", record_reset)
+    monkeypatch.setattr(TieringOffloadingManager, "on_reset_flushed", record_flushed)
+
+    fs_root = tmp_path / "fs_tier"
+    kv_transfer_config = KVTransferConfig(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "cpu_bytes_to_use": 256 << 20,
+            "block_size": CPU_BLOCK_SIZES,
+            "spec_name": "TieringOffloadingSpec",
+            "secondary_tiers": [{"type": "fs", "root_dir": str(fs_root)}],
+        },
+    )
+    sampling_params = SamplingParams(max_tokens=1)
+    # A prefix of whole offloaded blocks, plus the token to recompute.
+    num_prefix_chunks = 4
+    prefix = [100 + i for i in range(num_prefix_chunks * CPU_BLOCK_SIZES)]
+    prompt = TokensPrompt(prompt_token_ids=prefix + [7])
+
+    llm = LLM(
+        model="facebook/opt-125m",
+        max_model_len=2048,
+        gpu_memory_utilization=0.2,
+        # One step must schedule, run and collect its worker reports.
+        async_scheduling=False,
+        kv_transfer_config=kv_transfer_config,
+    )
+    engine = llm.llm_engine
+
+    def step_until(condition, what: str) -> None:
+        def stepped() -> bool:
+            engine.step()
+            return condition()
+
+        _poll_until(stepped, timeout_s=60, what=what)
+
+    try:
+        llm.generate(prompt, sampling_params, use_tqdm=False)
+        step_until(
+            lambda: _num_fs_tier_files(fs_root) >= num_prefix_chunks,
+            "the prompt to reach the fs tier",
+        )
+
+        # The workers keep the filler's stores unreported, so the reset
+        # flushes them in flight.
+        reports_open.clear()
+        filler = [5000 + i for i in range(num_prefix_chunks * CPU_BLOCK_SIZES)]
+        llm.generate(TokensPrompt(prompt_token_ids=filler + [7]), sampling_params)
+        # Steps that issue the finished filler's stores.
+        for _ in range(3):
+            engine.step()
+        assert not held.is_set()
+        llm.reset_prefix_cache(reset_connector=True)
+        assert held.is_set() and not released.is_set()
+
+        # No request is left, yet the engine must step until the workers'
+        # reports arrive.
+        reports_open.set()
+        step_until(released.is_set, "promotions to resume")
+        output = llm.generate(prompt, sampling_params, use_tqdm=False)[0]
+        # The reset emptied the GPU and CPU tiers: the prefix is promoted
+        # from the fs tier.
+        assert output.num_cached_tokens == len(prefix)
+    finally:
+        del llm
+
+
+def test_p2p_cache_reset_with_absent_decoder(monkeypatch):
+    """A real prefill engine can reset while its decoder never fetches KV."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    llm = LLM(
+        model="facebook/opt-125m",
+        max_model_len=256,
+        max_num_batched_tokens=256,
+        gpu_memory_utilization=0.2,
+        attention_config={"backend": "TRITON_ATTN"},
+        block_size=16,
+        enforce_eager=True,
+        async_scheduling=False,
+        disable_log_stats=False,
+        kv_transfer_config=KVTransferConfig(
             kv_connector="OffloadingConnector",
             kv_role="kv_both",
             kv_connector_extra_config={
-                "spec_name": "MockOffloadingSpec",
-                "spec_module_path": "tests.v1.kv_connector.unit.test_offloading_connector",  # noqa: E501
-                "block_size": offloaded_block_size,
+                "cpu_bytes_to_use": 8 << 20,
+                "block_size": 16,
+                "spec_name": "TieringOffloadingSpec",
+                "secondary_tiers": [{"type": "p2p", "host": "127.0.0.1", "port": 0}],
             },
+        ),
+    )
+    prompt = TokensPrompt(prompt_token_ids=list(range(100, 165)))
+    params = SamplingParams(
+        temperature=0,
+        max_tokens=1,
+        extra_args={
+            "kv_transfer_params": {"remote_decoder": {"kv_request_id": "absent"}}
+        },
+    )
+
+    def has_parked_cascade():
+        llm.llm_engine.step()
+        return any(
+            isinstance(m, Gauge)
+            and m.name == "vllm:kv_offload_tiering_active_cascade_jobs"
+            and m.value > 0
+            for m in llm.get_metrics()
         )
 
-        self.scheduler: Scheduler = create_scheduler(
-            vllm_config, num_blocks=num_gpu_blocks
-        )
-        self.worker_connector = OffloadingConnector(vllm_config, KVConnectorRole.WORKER)
-
-        # register worker kv_caches to enable OffloadingWorker creations
-        self.worker_connector.register_cross_layers_kv_cache(
-            kv_cache=torch.empty(0),
-            attn_backend=FlashAttentionBackend,
-        )
-
-        # extract connector of scheduler
-        scheduler_connector = self.scheduler.connector
-        assert scheduler_connector is not None
-        assert isinstance(scheduler_connector, OffloadingConnector)
-        self.scheduler_connector: OffloadingConnector = scheduler_connector
-
-        # extract mocked OffloadingManager of scheduler connector
-        connector_scheduler = scheduler_connector.connector_scheduler
-        assert connector_scheduler is not None
-        manager = connector_scheduler.manager
-        assert isinstance(manager, MagicMock)
-        self.manager: MagicMock = manager
-
-        assert connector_scheduler.gpu_block_size == gpu_block_size
-        assert connector_scheduler.offloaded_block_size == offloaded_block_size
-
-        # extract OffloadingSpec of worker_connector
-        connector_worker = self.worker_connector.connector_worker
-        assert connector_worker is not None
-        offloading_spec = connector_worker.spec
-        assert isinstance(offloading_spec, MockOffloadingSpec)
-        self.offloading_spec: MockOffloadingSpec = offloading_spec
-
-        # mapping (offloading address) -> gpu_block_index
-        self.offloaded: dict[Any, int] = {}
-
-        self.completed_loads: list[TransferSummary] = []
-        self.completed_stores: list[TransferSummary] = []
-        self.flushed_gpu_block_indexes: set[int] = set()
-
-        # maps {block_id: block_offset}
-        self.gpu_block_index: dict[int, int] = {}
-
-        init_none_hash(sha256)
-        self._block_hasher = get_request_block_hasher(gpu_block_size, sha256)
-
-        self._dummy_ctx: ForwardContext = ForwardContext(
-            no_compile_layers={},
-            attn_metadata={},
-            virtual_engine=0,
-            slot_mapping={},
-        )
-
-    def new_request(self, token_ids: list[int]):
-        self.req_id += 1
-
-        req = Request(
-            request_id=str(self.req_id),
-            prompt_token_ids=token_ids,
-            sampling_params=SamplingParams(max_tokens=1000),
-            pooling_params=None,
-            eos_token_id=EOS_TOKEN_ID,
-            block_hasher=self._block_hasher,
-        )
-
-        self.scheduler.add_request(req)
-
-    def _parse_transfers(self):
-        for transfer_spec in self.offloading_spec.get_flushed_transfers():
-            src_spec, dst_spec = transfer_spec
-            assert isinstance(src_spec, GPULoadStoreSpec)
-
-            for block_id in src_spec.block_ids:
-                self.flushed_gpu_block_indexes.add(
-                    self.gpu_block_index[block_id.item()]
-                )
-
-        block_size_factor = self.offloaded_block_size // self.gpu_block_size
-
-        for transfer_spec in self.offloading_spec.get_completed_transfers():
-            src_spec, dst_spec = transfer_spec
-
-            if isinstance(src_spec, GPULoadStoreSpec):
-                store = True
-                gpu_spec = src_spec
-                offload_spec = dst_spec
-            else:
-                store = False
-                gpu_spec = dst_spec
-                offload_spec = src_spec
-
-            assert isinstance(offload_spec, MockLoadStoreSpec)
-            assert isinstance(gpu_spec, GPULoadStoreSpec)
-
-            gpu_block_indices: list[int] = []
-            for block_id in gpu_spec.block_ids:
-                gpu_block_indices.append(self.gpu_block_index[block_id.item()])
-
-            # list of (block_hash, sub_block_offset)
-            offload_addresses: list[Any] = []
-            for block_hash in offload_spec.block_hashes:
-                for sub_block_idx in range(block_size_factor):
-                    offload_addresses.append((block_hash, sub_block_idx))
-
-            if store:
-                assert len(gpu_block_indices) == len(offload_addresses)
-
-                self.completed_stores.append(
-                    TransferSummary(gpu_block_indices, offload_addresses)
-                )
-            else:
-                remainder_sub_block_count = len(offload_addresses) - len(
-                    gpu_block_indices
-                )
-                assert remainder_sub_block_count >= 0
-                assert remainder_sub_block_count < block_size_factor
-                offload_addresses = offload_addresses[remainder_sub_block_count:]
-
-                self.completed_loads.append(
-                    TransferSummary(gpu_block_indices, offload_addresses)
-                )
-
-    def _update_gpu_block_idx(self):
-        for blocks in self.scheduler.kv_cache_manager.coordinator.single_type_managers[
-            0
-        ].req_to_blocks.values():
-            for block_idx, block in enumerate(blocks):
-                self.gpu_block_index[block.block_id] = block_idx
-
-    def _run(self, decoded_tokens: list[int], complete_transfers: bool):
-        """
-        Runs multiple engine (scheduler + worker) steps.
-        Assumes a single request is running.
-
-        Args:
-            decoded_tokens: the tokens to yield at each step.
-            complete_transfers: complete transfers immediately
-        """
-
-        tokens_iter = iter(decoded_tokens)
-        token_id = next(tokens_iter, None)
-        while True:
-            assert self.scheduler.requests
-
-            scheduler_output = self.scheduler.schedule()
-            self._update_gpu_block_idx()
-
-            kv_connector_metadata = scheduler_output.kv_connector_metadata
-            assert kv_connector_metadata is not None
-            assert isinstance(kv_connector_metadata, OffloadingConnectorMetadata)
-
-            if scheduler_output.preempted_req_ids:
-                self.worker_connector.handle_preemptions(
-                    scheduler_output.preempted_req_ids
-                )
-
-            self.worker_connector.bind_connector_metadata(kv_connector_metadata)
-            self.worker_connector.start_load_kv(self._dummy_ctx)
-
-            if scheduler_output.total_num_scheduled_tokens > 0:
-                self.worker_connector.wait_for_save()
-
-            if complete_transfers:
-                self.offloading_spec.complete_transfers()
-
-            finished_sending, finished_recving = self.worker_connector.get_finished(
-                scheduler_output.finished_req_ids
-            )
-
-            self.worker_connector.clear_connector_metadata()
-
-            model_runner_output = create_model_runner_output(
-                reqs=self.scheduler.running,
-                finished_sending=finished_sending,
-                finished_recving=finished_recving,
-                token_id=token_id or 0,
-            )
-
-            prev_token_id = token_id
-            if self.scheduler.running:
-                token_id = next(tokens_iter, None)
-
-            self.scheduler.update_from_output(scheduler_output, model_runner_output)
-
-            if (
-                prev_token_id is EOS_TOKEN_ID
-                and prev_token_id != token_id
-                and self.scheduler.requests
-            ):
-                # continue for one more step to allow offloading to kick off
-                continue
-
-            if token_id is None:
-                break
-
-        self._parse_transfers()
-
-        # run one more step to update finished stored
-        if EOS_TOKEN_ID in decoded_tokens:
-            assert not self.scheduler.running
-
-            while self.scheduler.requests:
-                scheduler_output = self.scheduler.schedule()
-
-                finished_sending, finished_recving = self.worker_connector.get_finished(
-                    scheduler_output.finished_req_ids
-                )
-
-                assert not finished_recving
-
-                model_runner_output = copy.deepcopy(EMPTY_MODEL_RUNNER_OUTPUT)
-                model_runner_output.kv_connector_output = KVConnectorOutput(
-                    finished_sending=finished_sending
-                )
-
-                self.scheduler.update_from_output(scheduler_output, model_runner_output)
-
-    def run(
-        self,
-        decoded_tokens: list[int],
-        complete_transfers: bool = True,
-        expected_stored_gpu_block_indexes: tuple[int, ...] = (),
-        expected_loaded_gpu_block_indexes: tuple[int, ...] = (),
-        expected_flushed_gpu_block_indexes: tuple[int, ...] = (),
-    ):
-        """
-        Runs multiple engine (scheduler + worker) steps.
-        Assumes a single request is running.
-
-        Args:
-            decoded_tokens: the tokens to yield at each step.
-            complete_transfers: complete transfers immediately
-            expected_stored_gpu_block_indexes: GPU block indexes
-                that are expected to be written during the run.
-            expected_loaded_gpu_block_indexes: GPU block indexes
-                that are expected to be loaded during the run.
-            expected_flushed_gpu_block_indexes: GPU block indexes
-                that are expected to be flushed during the run.
-        """
-
-        self.manager.reset_mock()
-        self._run(decoded_tokens, complete_transfers)
-
-        loaded_gpu_block_indexes: set[int] = set()
-        for transfer in self.completed_loads:
-            for gpu_block_idx, offloaded_address in zip(
-                transfer.gpu_block_indices, transfer.offload_addresses
-            ):
-                loaded_gpu_block_indexes.add(gpu_block_idx)
-                assert gpu_block_idx == self.offloaded[offloaded_address]
-
-        assert set(expected_loaded_gpu_block_indexes) == loaded_gpu_block_indexes
-        self.completed_loads.clear()
-
-        stored_gpu_block_indexes: set[int] = set()
-        for transfer in self.completed_stores:
-            for gpu_block_idx, offloaded_address in zip(
-                transfer.gpu_block_indices, transfer.offload_addresses
-            ):
-                stored_gpu_block_indexes.add(gpu_block_idx)
-                self.offloaded[offloaded_address] = gpu_block_idx
-
-        assert set(expected_stored_gpu_block_indexes) == stored_gpu_block_indexes
-        self.completed_stores.clear()
-
-        assert set(expected_flushed_gpu_block_indexes) == self.flushed_gpu_block_indexes
-        self.flushed_gpu_block_indexes.clear()
-
-
-@pytest.fixture
-def request_runner():
-    runners = []
-
-    def runner_factory(offloaded_block_size, gpu_block_size, num_gpu_blocks):
-        runner = RequestRunner(
-            offloaded_block_size=offloaded_block_size,
-            gpu_block_size=gpu_block_size,
-            num_gpu_blocks=num_gpu_blocks,
-        )
-        runners.append(runner)
-        return runner
-
-    yield runner_factory  # pass factory to the test
-
-
-def generate_store_output(block_hashes: Iterable[BlockHash]):
-    block_hashes = list(block_hashes)
-    return PrepareStoreOutput(
-        block_hashes_to_store=list(block_hashes),
-        store_spec=MockLoadStoreSpec(block_hashes),
-        block_hashes_evicted=[],
-    )
-
-
-def test_offloading_connector(request_runner):
-    offloaded_block_size = 12
-    gpu_block_size = 4
-    num_gpu_blocks = 100
-    block_size_factor = offloaded_block_size // gpu_block_size
-
-    runner = request_runner(
-        offloaded_block_size=offloaded_block_size,
-        gpu_block_size=gpu_block_size,
-        num_gpu_blocks=num_gpu_blocks,
-    )
-
-    # 3 blocks, store just the middle block (skip first and last)
-    # blocks = [0, 1, 2], [3, 4, 5], [6, 7, 8]
-    runner.new_request(token_ids=[0] * offloaded_block_size * 3)
-    runner.manager.prepare_store.side_effect = (
-        lambda block_hashes: generate_store_output(list(block_hashes)[1:2])
-    )
-    runner.run(decoded_tokens=[0])
-
-    # add block missing 1 token -> no offload
-    runner.run(
-        decoded_tokens=[0] * (offloaded_block_size - 1),
-        expected_stored_gpu_block_indexes=(3, 4, 5),
-    )
-    runner.manager.prepare_store.assert_not_called()
-
-    # +1 token -> single block, fail prepare_store
-    runner.manager.prepare_store.side_effect = lambda block_hashes: None
-    runner.run(decoded_tokens=[0])
-    runner.manager.prepare_store.assert_called()
-
-    # 1 more block, now set block_hashes_to_store = []
-    runner.manager.prepare_store.side_effect = (
-        lambda block_hashes: generate_store_output([])
-    )
-    runner.run(decoded_tokens=[0] * offloaded_block_size)
-
-    # 1 more block, now check touch was called with all 6 blocks
-    runner.manager.prepare_store.side_effect = (
-        lambda block_hashes: generate_store_output(block_hashes)
-    )
-    runner.run(decoded_tokens=[0] * offloaded_block_size)
-    runner.manager.touch.assert_called()
-    block_hashes1 = list(runner.manager.touch.call_args.args[0])
-    assert len(block_hashes1) == 6
-
-    # terminate request
-    runner.run(
-        decoded_tokens=[EOS_TOKEN_ID],
-        expected_stored_gpu_block_indexes=(15, 16, 17),
-    )
-
-    # create a new request differing only on the last token
-    runner.new_request(token_ids=[0] * (offloaded_block_size * 6 - 1) + [1])
-    runner.run(decoded_tokens=[0])
-    runner.manager.touch.assert_called()
-    block_hashes2 = list(runner.manager.touch.call_args.args[0])
-    assert len(block_hashes2) == 6
-
-    # verify hashes are the same, except for the last block
-    assert block_hashes1[:5] == block_hashes2[:5]
-    assert block_hashes1[5] != block_hashes2[5]
-
-    # terminate request
-    runner.run(
-        decoded_tokens=[EOS_TOKEN_ID],
-        expected_stored_gpu_block_indexes=tuple(range(6 * block_size_factor)),
-    )
-
-    # full_block_tokens - num_computed_tokens < offloaded_block_size
-    runner.new_request(
-        token_ids=[0] * gpu_block_size + [1] * (offloaded_block_size - gpu_block_size)
-    )
-    runner.manager.prepare_store.side_effect = (
-        lambda block_hashes: generate_store_output([])
-    )
-    runner.run(decoded_tokens=[EOS_TOKEN_ID])
-    runner.manager.lookup.assert_not_called()
-
-    # single block lookup with no hits
-    runner.new_request(token_ids=[1] * offloaded_block_size)
-    runner.manager.prepare_store.side_effect = (
-        lambda block_hashes: generate_store_output([])
-    )
-    runner.run(decoded_tokens=[EOS_TOKEN_ID])
-    runner.manager.lookup.assert_called()
-    assert len(list(runner.manager.lookup.call_args.args[0])) == 1
-
-    # single block lookup with a hit
-    runner.scheduler.reset_prefix_cache()
-    runner.new_request(token_ids=[0] * offloaded_block_size)
-    runner.manager.prepare_store.side_effect = (
-        lambda block_hashes: generate_store_output([])
-    )
-    runner.manager.lookup.return_value = 1
-    runner.run(
-        decoded_tokens=[EOS_TOKEN_ID], expected_loaded_gpu_block_indexes=(0, 1, 2)
-    )
-
-    # single block lookup with a hit in a middle block
-    runner.new_request(
-        token_ids=[0] * offloaded_block_size * 2 + [1] * offloaded_block_size
-    )
-    runner.manager.prepare_store.side_effect = (
-        lambda block_hashes: generate_store_output([])
-    )
-    runner.manager.lookup.return_value = 1
-    runner.run(
-        decoded_tokens=[EOS_TOKEN_ID], expected_loaded_gpu_block_indexes=(3, 4, 5)
-    )
-
-    # test take_events
-    def to_hashes(int_hashes: list[int]) -> list[BlockHash]:
-        return [BlockHash(str(i).encode()) for i in int_hashes]
-
-    def take_events() -> Iterable[OffloadingEvent]:
-        yield OffloadingEvent(
-            block_hashes=to_hashes([1, 2, 3]), block_size=16, medium="A", removed=False
-        )
-        yield OffloadingEvent(
-            block_hashes=to_hashes([4, 5, 6]), block_size=32, medium="B", removed=True
-        )
-
-    runner.manager.take_events.side_effect = take_events
-    events = list(runner.scheduler_connector.take_events())
-    assert len(events) == 2
-    event = events[0]
-    assert isinstance(event, BlockStored)
-    assert event.block_hashes == to_hashes([1, 2, 3])
-    assert event.block_size == 16
-    assert event.medium == "A"
-    assert event.token_ids == []
-    assert event.parent_block_hash is None
-    assert event.lora_id is None
-    assert event.lora_name is None
-    event = events[1]
-    assert isinstance(event, BlockRemoved)
-    assert event.block_hashes == to_hashes([4, 5, 6])
-    assert event.medium == "B"
-
-
-def test_request_preemption(request_runner):
-    offloaded_block_size = 12
-    gpu_block_size = 4
-    num_gpu_blocks = 100
-
-    runner = request_runner(
-        offloaded_block_size=offloaded_block_size,
-        gpu_block_size=gpu_block_size,
-        num_gpu_blocks=num_gpu_blocks,
-    )
-
-    free_block_queue = runner.scheduler.kv_cache_manager.block_pool.free_block_queue
-    num_free_blocks_empty = free_block_queue.num_free_blocks
-
-    # 2 blocks, store all, without flushing
-    # blocks = [0, 1, 2], [3, 4, 5]
-    runner.new_request(token_ids=[0] * offloaded_block_size * 2)
-    runner.manager.prepare_store.side_effect = (
-        lambda block_hashes: generate_store_output(block_hashes)
-    )
-    runner.run(
-        decoded_tokens=[0],
-        complete_transfers=False,
-    )
-
-    # decode 2 more blocks - 1 gpu block, storing [6, 7, 8] (no flush)
-    runner.manager.prepare_store.side_effect = (
-        lambda block_hashes: generate_store_output(block_hashes)
-    )
-    runner.run(
-        decoded_tokens=[0] * (2 * offloaded_block_size - gpu_block_size),
-        complete_transfers=False,
-    )
-
-    # simulate KV cache running out of space
-    free_block_queue.num_free_blocks = 0
-
-    # request should be preempted now
-    runner.run(
-        decoded_tokens=[],
-        complete_transfers=False,
-        expected_flushed_gpu_block_indexes=(0, 1, 2, 3, 4, 5, 6, 7, 8),
-        expected_stored_gpu_block_indexes=(0, 1, 2, 3, 4, 5, 6, 7, 8),
-    )
-
-    # restore KV cache space and reset GPU prefix cache
-    free_block_queue.num_free_blocks = num_free_blocks_empty
-    runner.scheduler.reset_prefix_cache()
-
-    # request should now return from preemption
-    # re-load [0, ..., 8] from the CPU and store [9, 10, 11]
-    runner.manager.lookup.return_value = 3
-    runner.manager.prepare_store.side_effect = (
-        lambda block_hashes: generate_store_output(block_hashes)
-    )
-    runner.run(
-        decoded_tokens=[0] * gpu_block_size,
-        expected_loaded_gpu_block_indexes=(0, 1, 2, 3, 4, 5, 6, 7, 8),
-    )
-
-    runner.run(
-        decoded_tokens=[EOS_TOKEN_ID],
-        expected_stored_gpu_block_indexes=(9, 10, 11),
-    )
-
-
-def test_concurrent_lookups_of_the_same_prefix(request_runner):
-    offloaded_block_size = 12
-    gpu_block_size = 4
-    num_gpu_blocks = 100
-
-    runner = request_runner(
-        offloaded_block_size=offloaded_block_size,
-        gpu_block_size=gpu_block_size,
-        num_gpu_blocks=num_gpu_blocks,
-    )
-
-    # store 1 blocks
-    runner.new_request(token_ids=[0] * offloaded_block_size)
-    runner.manager.prepare_store.side_effect = (
-        lambda block_hashes: generate_store_output(block_hashes)
-    )
-    runner.run(
-        decoded_tokens=[EOS_TOKEN_ID],
-        expected_stored_gpu_block_indexes=(0, 1, 2),
-    )
-
-    # start a request to load the first block, but don't complete
-    runner.scheduler.reset_prefix_cache()
-    runner.new_request(token_ids=[0] * offloaded_block_size)
-    runner.manager.lookup.return_value = 1
-    runner.run(
-        decoded_tokens=[],
-        complete_transfers=False,
-    )
-
-    # request triggered a load
-    transfer_jobs = list(runner.offloading_spec.handler.transfer_specs)
-    assert transfer_jobs
-
-    # start a new request to load the same first block
-    runner.new_request(token_ids=[0] * offloaded_block_size)
-    runner.manager.lookup.return_value = 1
-    runner.run(
-        decoded_tokens=[],
-        complete_transfers=False,
-    )
-
-    # request did not trigger a load
-    assert transfer_jobs == list(runner.offloading_spec.handler.transfer_specs)
-
-    # complete transfers
-    runner.manager.prepare_store.side_effect = (
-        lambda block_hashes: generate_store_output([])
-    )
-    runner.run(
-        decoded_tokens=[EOS_TOKEN_ID],
-        expected_loaded_gpu_block_indexes=(0, 1, 2),
-    )
-
-    # second request will use the GPU prefix cache
-    assert transfer_jobs == list(runner.offloading_spec.handler.transfer_specs)
+    try:
+        before = llm.generate(prompt, params, use_tqdm=False)[0]
+        _poll_until(has_parked_cascade, timeout_s=10, what="a parked P2P store")
+        _wait_for_prefix_cache_reset(llm, reset_connector=True)
+        after = llm.generate(
+            prompt, SamplingParams(temperature=0, max_tokens=1), use_tqdm=False
+        )[0]
+        assert after.num_cached_tokens == 0
+        assert after.outputs[0].token_ids == before.outputs[0].token_ids
+    finally:
+        llm.llm_engine.engine_core.shutdown()

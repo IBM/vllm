@@ -11,13 +11,15 @@ from dataclasses import dataclass, fields
 from functools import reduce
 
 import jinja2
-from vllm_cutlass_library_extension import (
+from cutlass_library import (
     DataType,
     EpilogueScheduleTag,
     EpilogueScheduleType,
-    MixedInputKernelScheduleType,
     TileSchedulerTag,
     TileSchedulerType,
+)
+from vllm_cutlass_library_extension import (
+    MixedInputKernelScheduleType,
     VLLMDataType,
     VLLMDataTypeNames,
     VLLMDataTypeSize,
@@ -39,10 +41,10 @@ namespace machete {
 {% for impl_config in impl_configs %}
 {% set type_sig = gen_type_sig(impl_config.types) -%}
 {% for s in impl_config.schedules %}
-extern torch::Tensor impl_{{type_sig}}_sch_{{gen_sch_sig(s)}}(MMArgs);
+extern torch::stable::Tensor impl_{{type_sig}}_sch_{{gen_sch_sig(s)}}(MMArgs);
 {%- endfor %}
 
-torch::Tensor mm_dispatch_{{type_sig}}(MMArgs args) {
+torch::stable::Tensor mm_dispatch_{{type_sig}}(MMArgs args) {
   [[maybe_unused]] auto M = args.A.size(0);
   [[maybe_unused]] auto N = args.B.size(1);
   [[maybe_unused]] auto K = args.A.size(1);
@@ -59,14 +61,14 @@ torch::Tensor mm_dispatch_{{type_sig}}(MMArgs args) {
   if (*args.maybe_schedule == "{{ gen_sch_sig(s) }}")
     return impl_{{type_sig}}_sch_{{ gen_sch_sig(s) }}(args);
   {%- endfor %}
-  TORCH_CHECK_NOT_IMPLEMENTED(false, "machete_gemm(..) is not implemented for "
+  STD_TORCH_CHECK_NOT_IMPLEMENTED(false, "machete_gemm(..) is not implemented for "
                                      "schedule = ", *args.maybe_schedule);
 }
 {%- endfor %}
 
 
-static inline std::optional<at::ScalarType> maybe_scalartype(
-    std::optional<at::Tensor> const& t) {
+static inline std::optional<torch::headeronly::ScalarType> maybe_scalartype(
+    std::optional<torch::stable::Tensor> const& t) {
     if (!t) {
       return std::nullopt;
     } else {
@@ -74,7 +76,7 @@ static inline std::optional<at::ScalarType> maybe_scalartype(
     };
 }
 
-torch::Tensor mm_dispatch(MMArgs args) {
+torch::stable::Tensor mm_dispatch(MMArgs args) {
   auto out_type = args.maybe_out_type.value_or(args.A.scalar_type());
   auto a_type = args.A.scalar_type();
   auto maybe_g_scales_type = maybe_scalartype(args.maybe_group_scales);
@@ -105,19 +107,19 @@ torch::Tensor mm_dispatch(MMArgs args) {
   }
   {%- endfor %}
   
-  TORCH_CHECK_NOT_IMPLEMENTED(
+  STD_TORCH_CHECK_NOT_IMPLEMENTED(
     false, "machete_mm(..) is not implemented for "
-    "a_type=", args.A.scalar_type(),
+    "a_type=", torch::headeronly::toString(args.A.scalar_type()),
     ", b_type=", args.b_type.str(),
-    ", out_type=", out_type,
+    ", out_type=", torch::headeronly::toString(out_type),
     ", with_group_scale_type=", maybe_g_scales_type
-        ? toString(*maybe_g_scales_type) : "None",
+        ? torch::headeronly::toString(*maybe_g_scales_type) : "None",
     ", with_group_zeropoint_type=", maybe_g_zeros_type
-        ? toString(*maybe_g_zeros_type) : "None",
+        ? torch::headeronly::toString(*maybe_g_zeros_type) : "None",
     ", with_channel_scale_type=", maybe_ch_scales_type
-        ? toString(*maybe_ch_scales_type) : "None",
+        ? torch::headeronly::toString(*maybe_ch_scales_type) : "None",
     ", with_token_scale_type=", maybe_tok_scales_type
-        ? toString(*maybe_tok_scales_type) : "None",
+        ? torch::headeronly::toString(*maybe_tok_scales_type) : "None",
     "; implemented types are: \\n",
     {%- for impl_config in impl_configs %}
     {% set t = impl_config.types -%}
@@ -197,7 +199,7 @@ using Kernel_{{type_sig}} = MacheteKernelTemplate<
 
 {% for sch in schs %}
 {% set sch_sig = gen_sch_sig(sch) -%}
-torch::Tensor 
+torch::stable::Tensor 
 impl_{{type_sig}}_sch_{{sch_sig}}(MMArgs args) {
   return run_impl<Kernel_{{type_sig}}<sch_{{sch_sig}}>>(args);
 }
@@ -212,7 +214,7 @@ PREPACK_TEMPLATE = """
 
 namespace machete {
 
-torch::Tensor prepack_B_dispatch(PrepackBArgs args) {
+torch::stable::Tensor prepack_B_dispatch(PrepackBArgs args) {
   auto convert_type = args.maybe_group_scales_type.value_or(args.a_type);
   {%- for t in types %}
   {% set b_type = unsigned_type_with_bitwidth(t.b_num_bits) %}
@@ -231,12 +233,12 @@ torch::Tensor prepack_B_dispatch(PrepackBArgs args) {
   }
   {%- endfor %}
   
-  TORCH_CHECK_NOT_IMPLEMENTED(false, 
+  STD_TORCH_CHECK_NOT_IMPLEMENTED(false, 
     "prepack_B_dispatch(..) is not implemented for "
-    "atype = ", args.a_type,
+    "atype = ", torch::headeronly::toString(args.a_type),
     ", b_type = ", args.b_type.str(),
     ", with_group_scales_type= ", args.maybe_group_scales_type ? 
-        toString(*args.maybe_group_scales_type) : "None");
+        torch::headeronly::toString(*args.maybe_group_scales_type) : "None");
 }
 
 }; // namespace machete
@@ -288,8 +290,8 @@ def generate_sch_sig(schedule_config: ScheduleConfig) -> str:
     )
     cluster_shape = (
         f"{schedule_config.cluster_shape_mnk[0]}"
-        + f"x{schedule_config.cluster_shape_mnk[1]}"
-        + f"x{schedule_config.cluster_shape_mnk[2]}"
+        f"x{schedule_config.cluster_shape_mnk[1]}"
+        f"x{schedule_config.cluster_shape_mnk[2]}"
     )
     kernel_schedule = VLLMKernelScheduleTag[schedule_config.kernel_schedule].split(
         "::"
@@ -301,7 +303,7 @@ def generate_sch_sig(schedule_config: ScheduleConfig) -> str:
 
     return (
         f"{tile_shape}_{cluster_shape}_{kernel_schedule}"
-        + f"_{epilogue_schedule}_{tile_scheduler}"
+        f"_{epilogue_schedule}_{tile_scheduler}"
     )
 
 
@@ -496,7 +498,8 @@ def create_sources(impl_configs: list[ImplConfig], num_impl_files=8):
 
 
 def generate():
-    # See csrc/quantization/machete/Readme.md, the Codegeneration for more info
+    # See csrc/quantization/machete/Readme.md, the
+    # Codegeneration for more info
     # about how this works
     SCRIPT_DIR = os.path.dirname(__file__)
 

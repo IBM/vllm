@@ -1,17 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import contextlib
 import json
 from collections.abc import Sequence
 from typing import Any
 
 import regex as re
 
-from vllm.entrypoints.openai.chat_completion.protocol import (
-    ChatCompletionRequest,
-)
-from vllm.entrypoints.openai.engine.protocol import (
+from vllm.entrypoints.generate.base.protocol import (
     DeltaFunctionCall,
     DeltaMessage,
     DeltaToolCall,
@@ -19,10 +15,19 @@ from vllm.entrypoints.openai.engine.protocol import (
     FunctionCall,
     ToolCall,
 )
+from vllm.entrypoints.openai.chat_completion.protocol import (
+    ChatCompletionRequest,
+)
+from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.logger import init_logger
 from vllm.tokenizers import TokenizerLike
 from vllm.tool_parsers.abstract_tool_parser import (
+    Tool,
     ToolParser,
+)
+from vllm.tool_parsers.utils import (
+    coerce_to_schema_type,
+    extract_types_from_schema,
 )
 from vllm.utils import random_uuid
 
@@ -30,8 +35,7 @@ logger = init_logger(__name__)
 
 
 class Step3ToolParser(ToolParser):
-    """
-    Tool parser for a model that uses a specific XML-like format for tool calls.
+    """Tool parser for a model that uses a specific XML-like format for tool calls.
     This version uses a robust, stateful, cursor-based streaming parser and
     consolidates tool arguments into a single message.
     """
@@ -43,14 +47,16 @@ class Step3ToolParser(ToolParser):
     TOOL_SEP = "<｜tool_sep｜>"
     SPECIAL_TOKENS = [TOOL_CALLS_BEGIN, TOOL_CALLS_END, TOOL_CALL_BEGIN, TOOL_CALL_END]
 
-    def __init__(self, tokenizer: TokenizerLike):
-        super().__init__(tokenizer)
+    def __init__(self, tokenizer: TokenizerLike, tools: list[Tool] | None = None):
+        super().__init__(tokenizer, tools)
         self.position = 0
         # Explicit state flags for robust streaming
         self.tool_block_started = False
         self.tool_block_finished = False
 
-    def adjust_request(self, request: ChatCompletionRequest) -> ChatCompletionRequest:
+    def adjust_request(
+        self, request: ChatCompletionRequest | ResponsesRequest
+    ) -> ChatCompletionRequest | ResponsesRequest:
         request = super().adjust_request(request)
         if request.tools and request.tool_choice != "none":
             request.skip_special_tokens = False
@@ -67,8 +73,9 @@ class Step3ToolParser(ToolParser):
 
         params: dict[str, str] = {}
         param_matches = re.findall(
-            r'<steptml:parameter name="([^"]+)">([^<]*)</steptml:parameter>',
+            r'<steptml:parameter name="([^"]+)">(.*?)</steptml:parameter>',
             action_text,
+            re.DOTALL,
         )
         for name, value in param_matches:
             params[name] = value.strip()
@@ -78,34 +85,20 @@ class Step3ToolParser(ToolParser):
         self,
         func_name: str,
         params: dict[str, Any],
-        request: ChatCompletionRequest,
     ) -> dict[str, Any]:
-        for tool in request.tools or []:
+        for tool in self.tools or []:
             if tool.function.name == func_name:
                 schema = tool.function.parameters or {}
                 properties = schema.get("properties", {})
                 for key, value in params.items():
                     if not isinstance(value, str):
                         continue
-                    prop = properties.get(key, {})
-                    typ = prop.get("type")
-                    if typ == "string":
-                        params[key] = value.strip()
-                    elif typ == "integer":
-                        with contextlib.suppress(ValueError):
-                            params[key] = int(value)
-                    elif typ == "number":
-                        with contextlib.suppress(ValueError):
-                            params[key] = float(value)
-                    elif typ == "boolean":
-                        lower_val = value.lower()
-                        params[key] = (
-                            lower_val == "true"
-                            if lower_val in ("true", "false")
-                            else value
-                        )
-                    elif typ == "null":
-                        params[key] = None if value.lower() == "null" else value
+                    # Resolve `type` lists and anyOf/oneOf/allOf, so nullable
+                    # params such as Optional[int] are coerced like plain ones.
+                    params[key] = coerce_to_schema_type(
+                        value.strip(),
+                        extract_types_from_schema(properties.get(key)),
+                    )
                 break
         return params
 
@@ -230,7 +223,6 @@ class Step3ToolParser(ToolParser):
                     final_args = self._cast_arguments(
                         function_name,
                         tool_call_arr.get("parameters", {}),  # type: ignore
-                        request,
                     )
                     if final_args:
                         final_args_json = json.dumps(final_args, ensure_ascii=False)
@@ -287,7 +279,7 @@ class Step3ToolParser(ToolParser):
             function_name, params_dict = self._parse_steptml_invoke(invoke_part)
 
             if function_name and params_dict is not None:
-                params_dict = self._cast_arguments(function_name, params_dict, request)
+                params_dict = self._cast_arguments(function_name, params_dict)
                 params_str = json.dumps(params_dict, ensure_ascii=False)
                 tool_calls.append(
                     ToolCall(

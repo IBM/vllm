@@ -9,7 +9,7 @@ from vllm.platforms import current_platform
 if current_platform.is_cuda_alike():
     from vllm import _custom_ops as ops
 elif current_platform.is_xpu():
-    from vllm._ipex_ops import ipex_ops as ops  # type: ignore[no-redef]
+    from vllm._xpu_ops import xpu_ops as ops  # type: ignore[no-redef]
 
 
 class PagedAttention:
@@ -38,6 +38,7 @@ class PagedAttention:
         kv_cache_dtype: str,
         k_scale: torch.Tensor,
         v_scale: torch.Tensor,
+        interleaved_v: bool,
     ) -> None:
         ops.reshape_and_cache(
             key,
@@ -48,4 +49,5 @@ class PagedAttention:
             kv_cache_dtype,
             k_scale,
             v_scale,
+            interleaved_v,
         )

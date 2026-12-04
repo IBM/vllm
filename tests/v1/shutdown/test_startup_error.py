@@ -15,15 +15,14 @@ from vllm import LLM
 from vllm.distributed import get_tensor_model_parallel_rank
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.model_executor.models.llama import LlamaForCausalLM
-from vllm.utils.torch_utils import cuda_device_count_stateless
+from vllm.platforms import current_platform
 from vllm.v1.engine.async_llm import AsyncLLM
 
-MODELS = ["hmellor/tiny-random-LlamaForCausalLM"]
+MODELS = ["vllm-project/tiny-random-LlamaForCausalLM"]
 
 
 def evil_method(self, *args, **kwargs):
     """Evil method that raises an exception."""
-
     if get_tensor_model_parallel_rank() == 0:
         raise Exception("Simulated Error in startup!")
 
@@ -31,7 +30,7 @@ def evil_method(self, *args, **kwargs):
 
 
 @pytest.fixture
-def rocm_evil_method(rocm_sitecustomize_factory, request):
+def evil_method_fixture(spawn_sitecustomize_factory, request):
     failing_method = request.getfixturevalue("failing_method")
     lines = [
         "from vllm.distributed import get_tensor_model_parallel_rank",
@@ -39,7 +38,7 @@ def rocm_evil_method(rocm_sitecustomize_factory, request):
         inspect.getsource(evil_method),
         f"LlamaForCausalLM.{failing_method} = {evil_method.__name__}",
     ]
-    rocm_sitecustomize_factory(lines)
+    spawn_sitecustomize_factory(lines)
 
 
 @pytest.mark.timeout(SHUTDOWN_TEST_TIMEOUT_SEC)
@@ -48,7 +47,7 @@ def rocm_evil_method(rocm_sitecustomize_factory, request):
 @pytest.mark.parametrize("failing_method", ["forward", "load_weights"])
 def test_async_llm_startup_error(
     monkeypatch,
-    rocm_evil_method,
+    evil_method_fixture,
     model: str,
     tensor_parallel_size: int,
     failing_method: str,
@@ -57,7 +56,7 @@ def test_async_llm_startup_error(
     Test profiling (forward()) and load weights failures.
     AsyncLLM always uses an MP client.
     """
-    if cuda_device_count_stateless() < tensor_parallel_size:
+    if current_platform.device_count() < tensor_parallel_size:
         pytest.skip(reason="Not enough CUDA devices")
 
     # Monkeypatch an error in the model.
@@ -68,7 +67,7 @@ def test_async_llm_startup_error(
     )
 
     # Confirm we get an exception.
-    with pytest.raises(Exception, match="initialization failed"):
+    with pytest.raises(Exception, match=r"initialization fail(ed|ure)"):
         _ = AsyncLLM.from_engine_args(engine_args)
 
     # Confirm all the processes are cleaned up.
@@ -85,7 +84,7 @@ def test_async_llm_startup_error(
 @pytest.mark.parametrize("failing_method", ["forward", "load_weights"])
 def test_llm_startup_error(
     monkeypatch,
-    rocm_evil_method,
+    evil_method_fixture,
     model: str,
     tensor_parallel_size: int,
     enable_multiprocessing: bool,
@@ -97,9 +96,9 @@ def test_llm_startup_error(
     """
     # Skip non-Llama models since we monkeypatch LlamaForCausalLM specifically.
     # If MODELS list grows, each architecture needs its own test variant.
-    if model != "JackFram/llama-68m":
-        pytest.skip(reason="Only test JackFram/llama-68m")
-    if cuda_device_count_stateless() < tensor_parallel_size:
+    if model != "vllm-project/llama-68m":
+        pytest.skip(reason="Only test vllm-project/llama-68m")
+    if current_platform.device_count() < tensor_parallel_size:
         pytest.skip(reason="Not enough CUDA devices")
 
     with monkeypatch.context() as m:
@@ -111,7 +110,7 @@ def test_llm_startup_error(
 
         with pytest.raises(
             Exception,
-            match="initialization failed"
+            match=r"initialization fail(ed|ure)"
             if enable_multiprocessing
             else "Simulated Error in startup!",
         ):

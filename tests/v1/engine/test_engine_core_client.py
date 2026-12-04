@@ -8,6 +8,8 @@ import os
 import signal
 import time
 import uuid
+from collections import Counter
+from concurrent.futures import Future
 from dataclasses import dataclass
 from threading import Thread
 from types import SimpleNamespace
@@ -23,17 +25,28 @@ from vllm import SamplingParams
 from vllm.distributed.kv_events import BlockStored, KVEventBatch, ZmqEventPublisher
 from vllm.engine.arg_utils import EngineArgs
 from vllm.platforms import current_platform
+from vllm.pooling_params import LateInteractionParams, PoolingParams
 from vllm.usage.usage_lib import UsageContext
 from vllm.utils.torch_utils import set_default_torch_num_threads
-from vllm.v1.engine import EngineCoreRequest
+from vllm.v1.engine import (
+    EngineCoreOutputs,
+    EngineCoreReadyResponse,
+    EngineCoreRequest,
+)
 from vllm.v1.engine.core import EngineCore
 from vllm.v1.engine.core_client import (
     AsyncMPClient,
+    DPLBAsyncMPClient,
     EngineCoreClient,
+    MPClient,
     SyncMPClient,
 )
 from vllm.v1.engine.utils import CoreEngineProcManager
 from vllm.v1.executor.abstract import Executor
+from vllm.v1.pool.late_interaction import (
+    LATE_INTERACTION_MODE_CACHE_QUERY,
+    LATE_INTERACTION_MODE_SCORE_DOC,
+)
 
 from ...distributed.conftest import MockSubscriber
 from ...utils import create_new_process_for_each_test
@@ -69,7 +82,6 @@ def make_request(
         mm_features=None,
         sampling_params=params,
         pooling_params=None,
-        eos_token_id=None,
         arrival_time=time.time(),
         lora_request=None,
         cache_salt=None,
@@ -108,7 +120,7 @@ def test_mp_client_uses_env_timeout(monkeypatch: pytest.MonkeyPatch):
             return 1
 
         def recv_multipart(self):
-            return (b"\x00\x00", b"ready")
+            return (b"\x00\x00", b"")
 
     class DummySocket:
         def send_multipart(self, _msg, *, copy: bool = False, track: bool = False):
@@ -130,6 +142,9 @@ def test_mp_client_uses_env_timeout(monkeypatch: pytest.MonkeyPatch):
         def setsockopt(self, *_args, **_kwargs):
             pass
 
+        def getsockopt_string(self, _option):
+            return "inproc://dummy"
+
     monkeypatch.setattr(core_client_mod.zmq.Socket, "shadow", lambda *_: ShadowSocket())
     monkeypatch.setattr(
         core_client_mod, "make_zmq_socket", lambda *_, **__: DummySocket()
@@ -144,8 +159,12 @@ def test_mp_client_uses_env_timeout(monkeypatch: pytest.MonkeyPatch):
         data_parallel_hybrid_lb=False,
         data_parallel_external_lb=False,
         local_engines_only=False,
+        enable_elastic_ep=False,
     )
-    vllm_config = SimpleNamespace(parallel_config=parallel_config)
+    vllm_config = SimpleNamespace(
+        parallel_config=parallel_config,
+        cache_config=SimpleNamespace(effective_attention_block_size=None),
+    )
 
     client = core_client_mod.MPClient(
         asyncio_mode=False,
@@ -162,6 +181,372 @@ def test_mp_client_uses_env_timeout(monkeypatch: pytest.MonkeyPatch):
         assert poll_timeouts == [timeout_value * 1000]
     finally:
         client.shutdown()
+
+
+def _make_pooling_request(
+    request_id: str, *, mode: str | None = None, query_key: str | None = None
+) -> EngineCoreRequest:
+    late_interaction_params = None
+    if mode is not None and query_key is not None:
+        late_interaction_params = LateInteractionParams(
+            mode=mode,
+            query_key=query_key,
+        )
+
+    return EngineCoreRequest(
+        request_id=request_id,
+        prompt_token_ids=[1, 2, 3],
+        mm_features=None,
+        sampling_params=None,
+        pooling_params=PoolingParams(
+            task="token_embed",
+            late_interaction_params=late_interaction_params,
+        ),
+        arrival_time=time.time(),
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+    )
+
+
+def _make_dplb_client(num_engines: int = 3, client_count: int = 1) -> DPLBAsyncMPClient:
+    client = object.__new__(DPLBAsyncMPClient)
+    client.client_count = client_count
+    client.reqs_in_flight = {}
+    client.streaming_reqs = set()
+    client.engine_inflight = Counter()
+    client.core_engines = [bytes([i, 0]) for i in range(num_engines)]
+    client.lb_engines = [[0, 0, 0.0] for _ in range(num_engines)]
+    client.eng_start_index = 0
+    client._kv_event_sources = {}
+    client.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(all2all_backend="allgather_reducescatter"),
+    )
+    return client
+
+
+def test_dplb_weight_checksums_gather_every_engine():
+    """call_utility_async on a DPLB client would keep only the first engine."""
+    client = _make_dplb_client(num_engines=2)
+
+    async def call_utility(method, *args, engine):
+        assert (method, args) == ("compute_weight_checksums", ())
+        return [{f"dp{engine[0]}:tp{tp}:w": "x"} for tp in (0, 1)]
+
+    client._call_utility_async = call_utility
+    workers = asyncio.run(client.compute_weight_checksums_async())
+    assert [key for worker in workers for key in worker] == [
+        "dp0:tp0:w",
+        "dp0:tp1:w",
+        "dp1:tp0:w",
+        "dp1:tp1:w",
+    ]
+
+
+def test_dplb_late_interaction_sticky_routing():
+    client = _make_dplb_client()
+
+    query_key = "rerank-abc-query-0"
+    query_request = _make_pooling_request(
+        "query-req", mode=LATE_INTERACTION_MODE_CACHE_QUERY, query_key=query_key
+    )
+    doc_request = _make_pooling_request(
+        "doc-req", mode=LATE_INTERACTION_MODE_SCORE_DOC, query_key=query_key
+    )
+
+    query_engine = client.get_core_engine_for_request(query_request)
+    doc_engine = client.get_core_engine_for_request(doc_request)
+
+    assert query_engine == doc_engine
+    assert client.reqs_in_flight["query-req"] == query_engine
+    assert client.reqs_in_flight["doc-req"] == doc_engine
+
+
+def test_dplb_non_late_interaction_still_uses_lb():
+    client = _make_dplb_client()
+    client.lb_engines = [[2, 1, 0.0], [0, 0, 0.0], [1, 0, 0.0]]
+
+    request = make_request(SamplingParams(max_tokens=1))
+    chosen_engine = client.get_core_engine_for_request(request)
+
+    assert chosen_engine == client.core_engines[1]
+    assert client.lb_engines[1][0] == 1
+
+
+def test_dplb_in_flight_request_stays_on_same_engine():
+    client = _make_dplb_client()
+    request = make_request(SamplingParams(max_tokens=1))
+    engine = client.core_engines[2]
+    client.reqs_in_flight[request.request_id] = engine
+    client.engine_inflight[engine] = 1
+
+    chosen_engine = client.get_core_engine_for_request(request)
+
+    assert chosen_engine == engine
+    assert client.engine_inflight[engine] == 1
+
+
+def test_dplb_burst_round_robins_despite_snapshot_rebinds():
+    """A stats snapshot rebind wipes the optimistic lb_engines increments;
+    the exact in-flight floor must keep a burst spreading round-robin."""
+    client = _make_dplb_client(num_engines=4)
+
+    for _ in range(4):
+        client.get_core_engine_for_request(make_request(SamplingParams(max_tokens=1)))
+    # Coordinator snapshot arrives, not yet reflecting the 4 routed requests.
+    client.lb_engines = [[0, 0, 0.0] for _ in range(4)]
+    for _ in range(4):
+        client.get_core_engine_for_request(make_request(SamplingParams(max_tokens=1)))
+
+    assert sorted(client.engine_inflight.values()) == [2, 2, 2, 2]
+
+
+@pytest.mark.asyncio
+async def test_dplb_scale_down_routes_after_stale_stats_snapshot():
+    """A coordinator snapshot during scale-down must only route to survivors."""
+    import msgspec
+    import zmq.asyncio
+
+    client = _make_dplb_client(num_engines=4)
+    client.engine_ranks_managed = list(range(4))
+    client.engines_running = True
+    client.current_wave = 0
+    client.resources = SimpleNamespace(stats_update_task=None)
+    client.stats_update_address = "inproc://scale-down-stats"
+    client.scale_sock_addr = "inproc://scale-down-notify"
+    pause_started = asyncio.Event()
+
+    async def pause_scheduler(*args, **kwargs):
+        pause_started.set()
+        await asyncio.Future()
+
+    client._call_utility_async = pause_scheduler
+
+    with (
+        zmq.asyncio.Context() as ctx,
+        ctx.socket(zmq.XPUB) as coordinator,
+        ctx.socket(zmq.PAIR) as scale_socket,
+    ):
+        client.ctx = ctx
+        coordinator.bind(client.stats_update_address)
+        scale_socket.bind(client.scale_sock_addr)
+        client._ensure_stats_update_task()
+        scale_task = None
+        try:
+            # Wait for subscription so the snapshot cannot be dropped.
+            await asyncio.wait_for(coordinator.recv(), timeout=5)
+            scale_task = asyncio.create_task(client._commit_scale_down_elastic_ep(2))
+            await asyncio.wait_for(pause_started.wait(), timeout=5)
+
+            # The coordinator still knows about all four engines while the
+            # client has already stopped routing to the two removed engines.
+            counts = [[0, 0, 0.0], [0, 0, 0.0], [1, 0, 0.0], [1, 0, 0.0]]
+            await coordinator.send(msgspec.msgpack.encode((counts, 1, True)))
+
+            async def wait_for_snapshot():
+                while client.current_wave != 1:
+                    await asyncio.sleep(0)
+
+            await asyncio.wait_for(wait_for_snapshot(), timeout=5)
+            chosen = client.get_core_engine_for_request(
+                _make_pooling_request("scale-down-request")
+            )
+            assert chosen == client.core_engines[0]
+        finally:
+            tasks = [client.resources.stats_update_task]
+            if scale_task is not None:
+                tasks.append(scale_task)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def test_dplb_snapshot_backpressure_overrides_inflight():
+    """An engine reported heavily loaded by the coordinator is avoided even
+    when this client has routed nothing to it."""
+    client = _make_dplb_client(num_engines=2)
+    client.lb_engines = [[5, 10, 0.0], [0, 0, 0.0]]
+
+    chosen = client.get_core_engine_for_request(
+        make_request(SamplingParams(max_tokens=1))
+    )
+
+    assert chosen == client.core_engines[1]
+
+
+def test_dplb_kv_pressure_amplifies_waiting_penalty():
+    """A waiting queue on a KV-bound engine (slow drain) is penalized, while
+    the same queue with low KV usage is not (e.g. transient burst)."""
+    client = _make_dplb_client(num_engines=2)
+    # Engine 0 has a smaller total but is KV-bound with a queue.
+    client.lb_engines = [[5, 10, 1.0], [0, 20, 0.2]]
+
+    chosen = client.get_core_engine_for_request(
+        make_request(SamplingParams(max_tokens=1))
+    )
+    assert chosen == client.core_engines[1]
+
+    # Same counts without KV pressure: the smaller total wins.
+    client = _make_dplb_client(num_engines=2)
+    client.lb_engines = [[5, 10, 0.2], [0, 20, 0.2]]
+
+    chosen = client.get_core_engine_for_request(
+        make_request(SamplingParams(max_tokens=1))
+    )
+    assert chosen == client.core_engines[0]
+
+
+def test_dplb_finished_requests_release_inflight():
+    client = _make_dplb_client(num_engines=2)
+
+    req = make_request(SamplingParams(max_tokens=1))
+    engine = client.get_core_engine_for_request(req)
+    assert client.engine_inflight[engine] == 1
+
+    outputs = EngineCoreOutputs(finished_requests={req.request_id})
+    asyncio.run(DPLBAsyncMPClient.process_engine_outputs(client, outputs))
+
+    assert client.engine_inflight[engine] == 0
+    assert req.request_id not in client.reqs_in_flight
+
+
+@pytest.mark.parametrize("final_sent", [False, True])
+def test_dplb_streaming_session_abort_goes_to_all_engines(final_sent: bool):
+    """A streaming-input chunk in flight when its session finished may
+    re-create it on any engine, so an open session's abort reaches every
+    engine. Other aborts go only to the routed engine."""
+    client = _make_dplb_client(num_engines=3)
+    client.resources = SimpleNamespace(engine_dead=False)
+    sent: dict[bytes, list[str]] = {}
+
+    async def abort_requests(request_ids, engine):
+        sent[engine] = request_ids
+
+    client._abort_requests = abort_requests
+
+    chunk = make_request(SamplingParams(max_tokens=1))
+    chunk.resumable = True
+    client.get_core_engine_for_request(chunk)
+    if final_sent:
+        chunk.resumable = False
+        client.get_core_engine_for_request(chunk)
+    # The engine finished the session, dropping its routing entry.
+    outputs = EngineCoreOutputs(finished_requests={chunk.request_id})
+    asyncio.run(DPLBAsyncMPClient.process_engine_outputs(client, outputs))
+    client.reqs_in_flight["live"] = client.core_engines[1]
+
+    asyncio.run(client.abort_requests_async([chunk.request_id, "live"]))
+
+    if final_sent:
+        expected = {client.core_engines[1]: ["live"]}
+    else:
+        expected = {engine: [chunk.request_id] for engine in client.core_engines}
+        expected[client.core_engines[1]].append("live")
+    assert sent == expected
+    assert not client.streaming_reqs
+
+
+@pytest.mark.parametrize(
+    ("effective_size", "other_size"),
+    [(None, None), (4224, 4224), (4224, 1056), (4224, None)],
+)
+def test_apply_ready_response_syncs_engine_metadata(effective_size, other_size):
+    import msgspec
+
+    client = object.__new__(MPClient)
+    client._effective_attention_block_sizes = set()
+    client.vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(block_size=16, num_gpu_blocks=0),
+        model_config=SimpleNamespace(max_model_len=8192),
+        parallel_config=SimpleNamespace(_coord_store_port=0),
+    )
+    client.stats_update_address = None
+    client.coordinator_input_address = None
+    client.coordinator_output_address = None
+
+    payload = msgspec.msgpack.encode(
+        EngineCoreReadyResponse(
+            max_model_len=8192,
+            num_gpu_blocks=100,
+            block_size=1056,
+            dp_stats_address=None,
+            dtype="bfloat16",
+            vllm_version="test",
+            world_size=1,
+            data_parallel_size=1,
+            tensor_parallel_size=1,
+            pipeline_parallel_size=1,
+            decode_context_parallel_size=1,
+            data_parallel_rank=0,
+            max_num_seqs=256,
+            max_num_batched_tokens=8192,
+            instance_id="test-instance",
+            supports_lora=False,
+            max_loras=0,
+            coord_store_port=1234,
+            coordinator_input_address="tcp://127.0.0.1:1235",
+            coordinator_output_address="tcp://127.0.0.1:1236",
+        )
+    )
+    fields = msgspec.msgpack.decode(payload)
+    if effective_size is None:
+        del fields["effective_attention_block_size"]
+    else:
+        fields["effective_attention_block_size"] = effective_size
+    client._apply_ready_response(msgspec.msgpack.encode(fields))
+    assert client.vllm_config.cache_config.block_size == 1056
+    cache_config = client.vllm_config.cache_config
+    assert cache_config.effective_attention_block_size == effective_size
+
+    fields["effective_attention_block_size"] = other_size
+    client._apply_ready_response(msgspec.msgpack.encode(fields))
+    assert cache_config.effective_attention_block_size == (
+        effective_size if effective_size == other_size else None
+    )
+
+    client._apply_ready_response(b"")
+    assert cache_config.effective_attention_block_size is None
+    assert client.vllm_config.parallel_config._coord_store_port == 1234
+    assert client.coordinator_input_address == "tcp://127.0.0.1:1235"
+    assert client.coordinator_output_address == "tcp://127.0.0.1:1236"
+
+
+def test_apply_ready_response_syncs_mamba_block_size():
+    import msgspec
+
+    client = object.__new__(MPClient)
+    client._effective_attention_block_sizes = set()
+    client.vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(block_size=16, num_gpu_blocks=0),
+        model_config=SimpleNamespace(max_model_len=8192),
+        parallel_config=SimpleNamespace(_coord_store_port=0),
+    )
+    client.stats_update_address = None
+
+    payload = msgspec.msgpack.encode(
+        EngineCoreReadyResponse(
+            max_model_len=8192,
+            num_gpu_blocks=100,
+            block_size=1056,
+            dp_stats_address=None,
+            dtype="bfloat16",
+            vllm_version="test",
+            world_size=1,
+            data_parallel_size=1,
+            tensor_parallel_size=1,
+            pipeline_parallel_size=1,
+            decode_context_parallel_size=1,
+            data_parallel_rank=0,
+            max_num_seqs=256,
+            max_num_batched_tokens=8192,
+            instance_id="test-instance",
+            supports_lora=False,
+            max_loras=0,
+            mamba_block_size=1056,
+        )
+    )
+    client._apply_ready_response(payload)
+    assert client.vllm_config.cache_config.mamba_block_size == 1056
 
 
 def loop_until_done(client: EngineCoreClient, outputs: dict):
@@ -279,6 +664,19 @@ def echo_dc_nested(
     return structures.get(structure_type, val)
 
 
+def future_echo(self, value: Any, num_wait_loops: int = 2) -> Future:
+    """Utility that returns a Future completed once the engine is idle
+    (tests deferred utility path).
+    """
+    future: Future = Future()
+
+    def idle(engine: EngineCore):
+        future.set_result(value)
+
+    self._idle_state_callbacks.append(idle)
+    return future
+
+
 # --- Fixtures for subprocess patching ---
 # These create sitecustomize.py files that patch EngineCore in spawned
 # subprocesses. This is necessary because ROCm requires 'spawn' multiprocessing
@@ -375,6 +773,28 @@ def subprocess_echo_dc_nested_patch(monkeypatch, tmp_path):
                 "from vllm.v1.engine.core import EngineCore",
                 inspect.getsource(echo_dc_nested),
                 "EngineCore.echo_dc_nested = echo_dc_nested",
+            ]
+        )
+    )
+    monkeypatch.setenv(
+        "PYTHONPATH",
+        os.pathsep.join(filter(None, [str(tmp_path), os.getenv("PYTHONPATH")])),
+    )
+
+
+@pytest.fixture
+def subprocess_future_echo_patch(monkeypatch, tmp_path):
+    """Create sitecustomize.py so spawned subprocesses have future_echo method."""
+    sc = tmp_path / "sitecustomize.py"
+    sc.write_text(
+        "\n".join(
+            [
+                "from concurrent.futures import Future",
+                "from typing import Any",
+                "",
+                "from vllm.v1.engine.core import EngineCore",
+                inspect.getsource(future_echo),
+                "EngineCore.future_echo = future_echo",
             ]
         )
     )
@@ -741,7 +1161,7 @@ async def test_engine_core_client_util_method_nested_structures(
             )
             assert isinstance(result, dict) and len(result) == 2
             assert "list1" in result and "list2" in result
-            for key, lst in result.items():
+            for lst in result.values():
                 assert isinstance(lst, list) and len(lst) == 2
                 for item in lst:
                     assert isinstance(item, TestMessage) and item.message == "nested2"
@@ -787,6 +1207,55 @@ async def test_engine_core_client_util_method_nested_structures(
             client.shutdown()
 
 
+@pytest.mark.asyncio(loop_scope="function")
+async def test_engine_core_client_future_utility_async(
+    monkeypatch: pytest.MonkeyPatch,
+    subprocess_future_echo_patch,
+):
+    """Test that a utility returning a Future completes when the future is done
+    (engine uses add_done_callback).
+    """
+    with monkeypatch.context() as m:
+        m.setattr(EngineCore, "future_echo", future_echo, raising=False)
+
+        engine_args = EngineArgs(model=MODEL_NAME, enforce_eager=True)
+        vllm_config = engine_args.create_engine_config(
+            usage_context=UsageContext.UNKNOWN_CONTEXT
+        )
+        executor_class = Executor.get_class(vllm_config)
+
+        with set_default_torch_num_threads(1):
+            client = EngineCoreClient.make_client(
+                multiprocess_mode=True,
+                asyncio_mode=True,
+                vllm_config=vllm_config,
+                executor_class=executor_class,
+                log_stats=True,
+            )
+
+        try:
+            core_client: AsyncMPClient = client
+
+            # Completes after 2 engine steps (num_wait_loops=2)
+            result = await core_client.call_utility_async(
+                "future_echo", "future_result", 2
+            )
+            assert result == "future_result"
+
+            # None is a valid result (num_wait_loops=0 → completes on first step)
+            result = await core_client.call_utility_async("future_echo", None, 0)
+            assert result is None
+        finally:
+            client.shutdown()
+
+
+@pytest.mark.parametrize(
+    "model_name,num_groups",
+    [
+        ("meta-llama/Llama-3.2-1B-Instruct", 1),
+        ("google/gemma-3-1b-it", 7),
+    ],
+)
 @pytest.mark.parametrize(
     "multiprocessing_mode,publisher_config",
     [(True, "tcp"), (False, "inproc")],
@@ -795,14 +1264,17 @@ async def test_engine_core_client_util_method_nested_structures(
 def test_kv_cache_events(
     multiprocessing_mode: bool,
     publisher_config,
+    model_name: str,
+    num_groups: int,
 ):
     block_size = 16
     num_blocks = 2
 
     engine_args = EngineArgs(
-        model=MODEL_NAME,
+        model=model_name,
         enforce_eager=True,
         enable_prefix_caching=True,
+        prefix_cache_retention_interval=None,
         block_size=block_size,
     )
     engine_args.kv_events_config = publisher_config
@@ -836,26 +1308,29 @@ def test_kv_cache_events(
         assert result is not None, "No message received"
 
         seq, received = result
-
         assert seq == 0, "Sequence number mismatch"
-        assert len(received.events) == 1, "We should have exactly one BlockStored event"
-        event = received.events[0]
-        assert isinstance(event, BlockStored), "We should have a BlockStored event"
-        assert len(event.block_hashes) == num_blocks, (
-            "We should have a BlockStored event with 2 block_hashes"
+        assert len(received.events) == num_groups, (
+            f"Expected {num_groups} BlockStored event(s), got {len(received.events)}"
         )
-        assert event.block_size == block_size, (
-            "Block size should be the same as the block size"
-        )
-        assert event.parent_block_hash is None, "Parent block hash should be None"
-        assert event.lora_id is None, "Lora id should be None"
-        assert event.lora_name is None, "Lora name should be None"
-        assert len(event.token_ids) == num_blocks * block_size, (
-            "Token ids should be the same as the custom tokens"
-        )
-        assert event.token_ids == custom_tokens, (
-            "Token ids should be the same as the custom tokens"
-        )
+
+        for index, event in enumerate(received.events):
+            assert isinstance(event, BlockStored), "We should have a BlockStored event"
+            assert len(event.block_hashes) == num_blocks, (
+                "We should have a BlockStored event with 2 block_hashes"
+            )
+            assert event.block_size == block_size, (
+                "Block size should be the same as the block size"
+            )
+            assert event.parent_block_hash is None, "Parent block hash should be None"
+            assert event.lora_id is None, "Lora id should be None"
+            assert event.lora_name is None, "Lora name should be None"
+            assert len(event.token_ids) == num_blocks * block_size, (
+                "Token ids should be the same as the custom tokens"
+            )
+            assert event.token_ids == custom_tokens, (
+                "Token ids should be the same as the custom tokens"
+            )
+            assert event.group_idx == index
     finally:
         client.shutdown()
         subscriber.close()
@@ -918,7 +1393,7 @@ async def test_kv_cache_events_dp(
 
         # Create and add 25 requests
         # NOTE: attempts to force routing to both dp groups but can be flaky
-        for i in range(25):
+        for _ in range(25):
             await asyncio.sleep(0.01)
             request = make_request(sampling_params, custom_tokens)
             await client.add_request_async(request)
@@ -1002,11 +1477,9 @@ def test_startup_failure(monkeypatch: pytest.MonkeyPatch):
 
 @create_new_process_for_each_test()
 def test_engine_core_proc_instantiation_cuda_empty(monkeypatch: pytest.MonkeyPatch):
-    """
-    Test that EngineCoreProc can be instantiated when CUDA_VISIBLE_DEVICES
+    """Test that EngineCoreProc can be instantiated when CUDA_VISIBLE_DEVICES
     is empty. This ensures the engine frontend does not need access to GPUs.
     """
-
     from vllm.v1.engine.core import EngineCoreProc
     from vllm.v1.executor.abstract import Executor
 
@@ -1024,9 +1497,10 @@ def test_engine_core_proc_instantiation_cuda_empty(monkeypatch: pytest.MonkeyPat
         )
 
         mock_executor.get_kv_cache_specs.return_value = [{"default": mock_spec}]
+        mock_executor.get_supported_kv_cache_layouts.return_value = [["LBNHC"]]
         mock_executor.determine_available_memory.return_value = [1024 * 1024 * 1024]
         mock_executor.initialize_from_config.return_value = None
-        mock_executor.max_concurrent_batches = 1
+        mock_executor.supports_draft_weight_updates.return_value = False
 
         return mock_executor
 
@@ -1063,3 +1537,96 @@ def test_engine_core_proc_instantiation_cuda_empty(monkeypatch: pytest.MonkeyPat
         )
 
         engine_core_proc.shutdown()
+
+
+def _ready_response_with_weight_transfer(weight_transfer_config):
+    """Build a ready response against a mock executor."""
+    from vllm.v1.engine.core import EngineCoreProc
+
+    executor = MagicMock()
+    executor.supports_draft_weight_updates.return_value = True
+
+    proc = MagicMock()
+    proc.model_executor = executor
+    proc.vllm_config = MagicMock()
+    proc.vllm_config.weight_transfer_config = weight_transfer_config
+    proc.vllm_config.lora_config = None
+    proc.vllm_config.model_config.enable_sleep_mode = False
+    proc.scheduler = MagicMock()
+
+    response = EngineCoreProc._make_ready_response(proc)
+    return response, executor
+
+
+def test_ready_response_skips_draft_rpc_without_weight_transfer():
+    """No weight-transfer config: the executor must not be consulted."""
+    response, executor = _ready_response_with_weight_transfer(None)
+
+    executor.supports_draft_weight_updates.assert_not_called()
+    assert response.supports_draft_weight_updates is False
+
+
+def test_ready_response_queries_executor_with_weight_transfer():
+    """Weight transfer configured: the executor is still consulted."""
+    weight_transfer_config = MagicMock()
+    weight_transfer_config.backend = "nixl"
+
+    response, executor = _ready_response_with_weight_transfer(weight_transfer_config)
+
+    executor.supports_draft_weight_updates.assert_called_once()
+    assert response.supports_draft_weight_updates is True
+
+
+def test_apply_ready_response_retains_kv_event_sources():
+    """Each engine's resolved publisher config is kept by DP rank; engines
+    without KV events contribute nothing."""
+    import msgspec
+
+    from vllm.config.kv_events import KVEventsConfig
+
+    client = object.__new__(MPClient)
+    client._effective_attention_block_sizes = set()
+    client._kv_event_sources = {}
+    client.vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(block_size=16, num_gpu_blocks=0),
+        model_config=SimpleNamespace(max_model_len=8192),
+        parallel_config=SimpleNamespace(_coord_store_port=0),
+    )
+
+    def ready(rank: int, config: KVEventsConfig | None) -> bytes:
+        return msgspec.msgpack.encode(
+            EngineCoreReadyResponse(
+                max_model_len=8192,
+                num_gpu_blocks=100,
+                block_size=16,
+                dp_stats_address=None,
+                dtype="bfloat16",
+                vllm_version="test",
+                world_size=2,
+                data_parallel_size=2,
+                tensor_parallel_size=1,
+                pipeline_parallel_size=1,
+                decode_context_parallel_size=1,
+                data_parallel_rank=rank,
+                max_num_seqs=256,
+                max_num_batched_tokens=8192,
+                instance_id="test-instance",
+                supports_lora=False,
+                max_loras=0,
+                kv_events_config=config,
+            )
+        )
+
+    rank1 = KVEventsConfig(
+        enable_kv_cache_events=True, publisher="zmq", endpoint="tcp://10.0.0.2:41233"
+    )
+    client._apply_ready_response(ready(1, rank1))
+    client._apply_ready_response(ready(0, None))
+    assert client.get_kv_event_sources() == {1: rank1}
+
+    # A rank that comes back (elastic re-add) reports its new port.
+    rank1_again = KVEventsConfig(
+        enable_kv_cache_events=True, publisher="zmq", endpoint="tcp://10.0.0.2:47001"
+    )
+    client._apply_ready_response(ready(1, rank1_again))
+    assert client.get_kv_event_sources() == {1: rank1_again}

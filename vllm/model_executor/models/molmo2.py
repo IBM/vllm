@@ -3,7 +3,7 @@
 import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, fields
-from functools import cached_property, partial
+from functools import partial
 from itertools import islice
 from typing import Annotated, Any
 
@@ -11,22 +11,21 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from PIL import ImageOps
 from PIL.Image import Image
 from transformers import (
+    BaseImageProcessor,
+    BaseVideoProcessor,
     BatchFeature,
-    PretrainedConfig,
+    PreTrainedConfig,
     ProcessorMixin,
-    TensorType,
 )
 from transformers.image_utils import ImageInput
-from transformers.tokenization_utils_base import TextInput
-from transformers.video_utils import VideoInput, VideoMetadata
+from transformers.video_utils import VideoMetadata
+from typing_extensions import TypedDict
 
-from vllm.attention.layer import Attention
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
-from vllm.config.multimodal import BaseDummyOptions, VideoDummyOptions
+from vllm.config.multimodal import MultiModalDummyOptions, VideoDummyOptions
 from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_rank,
@@ -34,9 +33,10 @@ from vllm.distributed import (
     split_tensor_along_last_dim,
     tensor_model_parallel_all_gather,
 )
+from vllm.inputs import MultiModalDataDict
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import MulAndSilu, SiluAndMul, get_act_fn
-from vllm.model_executor.layers.attention.mm_encoder_attention import MMEncoderAttention
+from vllm.model_executor.layers.attention import Attention, MMEncoderAttention
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -51,11 +51,10 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
-from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.image import normalize_image
 from vllm.multimodal.inputs import (
-    MultiModalDataDict,
     MultiModalFieldConfig,
     MultiModalKwargsItems,
     VideoItem,
@@ -90,7 +89,6 @@ from .utils import (
     WeightsMapper,
     _merge_multimodal_embeddings,
     extract_layer_index,
-    is_pp_missing_parameter,
     make_empty_intermediate_tensors_factory,
     make_layers,
     maybe_prefix,
@@ -107,15 +105,14 @@ _MAX_VIDEO_FPS = 8
 
 
 class Molmo2ImageInputs(TensorSchema):
-    """
-    Dimensions:
-        - nc: The total number of crops (dynamic)
-        - np: The total number of patches per crop
-        - cps: Number of channels * patch_size * patch_size
-        - npp: Number of pooled patches (dynamic)
-        - pp: pooling_size * pooling_size
-        - ni: Number of images
-        - nt: Number of image tokens (dynamic)
+    """Dimensions:
+    - nc: The total number of crops (dynamic)
+    - np: The total number of patches per crop
+    - cps: Number of channels * patch_size * patch_size
+    - npp: Number of pooled patches (dynamic)
+    - pp: pooling_size * pooling_size
+    - ni: Number of images
+    - nt: Number of image tokens (dynamic)
     """
 
     pixel_values: Annotated[torch.Tensor, TensorShape("nc", "np", "cps")]
@@ -134,15 +131,14 @@ class Molmo2ImageInputs(TensorSchema):
 
 
 class Molmo2VideoInputs(TensorSchema):
-    """
-    Dimensions:
-        - nc: The total number of frames (dynamic)
-        - np: The total number of patches per frame
-        - cps: Number of channels * patch_size * patch_size
-        - npp: Number of pooled patches (dynamic)
-        - pp: pooling_size * pooling_size
-        - nv: Number of videos
-        - nt: Number of video tokens (dynamic)
+    """Dimensions:
+    - nc: The total number of frames (dynamic)
+    - np: The total number of patches per frame
+    - cps: Number of channels * patch_size * patch_size
+    - npp: Number of pooled patches (dynamic)
+    - pp: pooling_size * pooling_size
+    - nv: Number of videos
+    - nt: Number of video tokens (dynamic)
     """
 
     pixel_values_videos: Annotated[torch.Tensor, TensorShape("nc", "np", "cps")]
@@ -160,9 +156,14 @@ class Molmo2VideoInputs(TensorSchema):
     num_video_tokens: Annotated[torch.Tensor, TensorShape("nv")]
 
 
+class Molmo2MultiModalInputs(TypedDict, total=False):
+    images: Molmo2ImageInputs | None
+    videos: Molmo2VideoInputs | None
+
+
 @dataclass
 class VitConfig:
-    """Config for a vision transformer"""
+    """Config for a vision transformer."""
 
     hidden_size: int = 1152
     intermediate_size: int = 4304
@@ -187,7 +188,7 @@ class VitConfig:
 
 @dataclass
 class AdapterConfig:
-    """Config for a vit-llm adapter"""
+    """Config for a vit-llm adapter."""
 
     vit_layers: tuple[int, int] = (-3, -9)
     pooling_attention_mask: bool = False
@@ -202,7 +203,7 @@ class AdapterConfig:
 
 @dataclass
 class TextConfig:
-    """Configuration for a text model transformer"""
+    """Configuration for a text model transformer."""
 
     hidden_size: int = 3584
     """
@@ -477,7 +478,7 @@ class Molmo2VisionTransformer(nn.Module):
         super().__init__()
         scale = config.hidden_size**-0.5
         self.num_prefix_tokens: int = 0  # no class embeddings
-        self.patch_num = config.image_num_patch
+        self.patch_num: tuple[int, int] = config.image_num_patch
         self.positional_embedding = nn.Parameter(
             torch.randn(config.image_num_pos, config.hidden_size) * scale,
         )
@@ -490,10 +491,10 @@ class Molmo2VisionTransformer(nn.Module):
         self.transformer = Molmo2VisionBlockCollection(
             config,
             quant_config,
-            prefix=f"{prefix}.transformer",
+            prefix=maybe_prefix(prefix, "transformer"),
         )
 
-    def add_pos_emb(self, x: torch.Tensor, patch_num: int) -> torch.Tensor:
+    def add_pos_emb(self, x: torch.Tensor, patch_num: tuple[int, int]) -> torch.Tensor:
         pos_emb = self.positional_embedding
 
         pos_emb = pos_emb.reshape(
@@ -525,11 +526,9 @@ class Molmo2VisionTransformer(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
-        patch_num: int | None = None,
+        patch_num: tuple[int, int] | None = None,
     ) -> list[torch.Tensor]:
-        """
-        : param x: (batch_size, num_patch, n_pixels)
-        """
+        """: param x: (batch_size, num_patch, n_pixels)."""
         if patch_num is None:
             patch_num = self.patch_num
 
@@ -542,7 +541,7 @@ class Molmo2VisionTransformer(nn.Module):
 
 
 class ImagePoolingAttention(nn.Module):
-    """Multi-head attention used for image pooling"""
+    """Multi-head attention used for image pooling."""
 
     def __init__(
         self,
@@ -612,6 +611,7 @@ class ImagePoolingAttention(nn.Module):
                 self.head_dim,
                 self.scale,
                 num_kv_heads=self.num_kv_heads,
+                prefix=f"{prefix}.attn",
             )
 
     def forward_sdpa(
@@ -628,18 +628,6 @@ class ImagePoolingAttention(nn.Module):
         key = key.view(bsz, kv_len, self.num_kv_heads, self.head_dim)
         value = value.view(bsz, kv_len, self.num_kv_heads, self.head_dim)
 
-        if self.num_heads != self.num_kv_heads:
-            key = torch.repeat_interleave(
-                key,
-                self.num_heads // self.num_kv_heads,
-                dim=2,
-            )
-            value = torch.repeat_interleave(
-                value,
-                self.num_heads // self.num_kv_heads,
-                dim=2,
-            )
-
         query, key, value = (x.transpose(1, 2) for x in (query, key, value))
 
         out = F.scaled_dot_product_attention(
@@ -648,6 +636,7 @@ class ImagePoolingAttention(nn.Module):
             value,
             attn_mask=attn_mask,
             is_causal=False,
+            enable_gqa=self.num_heads > self.num_kv_heads,
         ).transpose(1, 2)
 
         return out.reshape(bsz, q_len, -1)
@@ -665,6 +654,7 @@ class ImagePoolingAttention(nn.Module):
         if self.use_pytorch_sdpa:
             output = self.forward_sdpa(xq, xk, xv, attn_mask)
         else:
+            assert self.attn is not None
             output = self.attn(xq, xk, xv)
 
         output, _ = self.o_proj(output)
@@ -673,7 +663,7 @@ class ImagePoolingAttention(nn.Module):
 
 
 class ImageProjectorMLP(nn.Module):
-    """MLP used for the image projector"""
+    """MLP used for the image projector."""
 
     def __init__(
         self,
@@ -713,12 +703,67 @@ class ImageProjectorMLP(nn.Module):
         return x
 
 
+def _prepare_molmo2_pooling(
+    image_features: torch.Tensor,
+    token_pooling: torch.Tensor,
+    *,
+    masked_average: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    batch_size, num_crops, num_patches, dim = image_features.shape
+    pool_size = token_pooling.shape[-1]
+
+    valid = token_pooling >= 0
+    flat_indices = token_pooling.clamp_min(0)
+    batch_offsets = torch.arange(
+        batch_size,
+        dtype=token_pooling.dtype,
+        device=token_pooling.device,
+    ).view(batch_size, 1, 1)
+    flat_indices.add_(batch_offsets * (num_crops * num_patches))
+
+    to_pool = torch.index_select(
+        image_features.reshape(-1, dim),
+        0,
+        flat_indices.reshape(-1),
+    )
+    to_pool = to_pool.reshape(-1, pool_size, dim)
+    to_pool.mul_(valid.reshape(-1, pool_size, 1))
+
+    if masked_average:
+        denom = valid.sum(-1, dtype=torch.float32).reshape(-1).clamp_min_(1)
+        query = to_pool.sum(-2, keepdim=True)
+        query.div_(denom[:, None, None])
+    else:
+        query = to_pool.mean(-2, keepdim=True)
+
+    return (
+        to_pool,
+        query,
+        valid.reshape(-1, 1, 1, pool_size),
+        valid.any(-1),
+    )
+
+
 class Molmo2VisionBackbone(nn.Module, SupportsQuant):
     packed_modules_mapping = {
         "merged_qkv": ["wq", "wk", "wv"],  # vision backbone
         "merged_kv": ["k_proj", "v_proj"],  # image_pooling_2d
         "merged_linear": ["gate_proj", "up_proj"],
     }
+
+    # Runs after the top-level mapper, so image_pooling_2d/image_projector
+    # source names are already renamed to q/k/v_proj and gate/up_proj.
+    hf_to_vllm_mapper = WeightsMapper(
+        orig_to_new_stacked={
+            "wq": ("merged_qkv", "q"),
+            "wk": ("merged_qkv", "k"),
+            "wv": ("merged_qkv", "v"),
+            "k_proj": ("merged_kv", 0),
+            "v_proj": ("merged_kv", 1),
+            "gate_proj": ("merged_linear", 0),
+            "up_proj": ("merged_linear", 1),
+        },
+    )
 
     def __init__(
         self,
@@ -778,9 +823,7 @@ class Molmo2VisionBackbone(nn.Module, SupportsQuant):
         return self.image_vit.patch_embedding.weight.device
 
     def encode_image(self, images: torch.Tensor) -> torch.Tensor:
-        """
-        : param images: (batch_size, num_crops, num_patch, n_pixels)
-        """
+        """: param images: (batch_size, num_crops, num_patch, n_pixels)."""
         B, T, N, D = images.shape
         images = images.view(B * T, N, D)
         image_features = self.image_vit(images)
@@ -806,37 +849,12 @@ class Molmo2VisionBackbone(nn.Module, SupportsQuant):
         images = images.to(device=self.device, dtype=self.dtype)
         image_features = self.encode_image(images)
 
-        dim = image_features.shape[-1]
-        valid = token_pooling >= 0
-        valid_token = torch.any(valid, -1)
-
-        # Use `token_pooling` to arange the features for image pooling
-        batch_idx = torch.arange(
-            token_pooling.shape[0],
-            dtype=torch.long,
-            device=token_pooling.device,
+        to_pool, query, valid, valid_token = _prepare_molmo2_pooling(
+            image_features,
+            token_pooling,
+            masked_average=self.adapter_config.pooling_attention_mask,
         )
-        batch_idx = torch.tile(
-            batch_idx.view(batch_size, 1, 1),
-            [1, token_pooling.shape[1], token_pooling.shape[2]],
-        )
-
-        # Now [batch, num_features, num_pooled_patches, dim]
-        to_pool = image_features.reshape(batch_size, -1, dim)[
-            batch_idx, torch.clip(token_pooling, 0)
-        ]
-        to_pool = to_pool * valid.to(self.dtype)[:, :, :, None]
-        to_pool = to_pool.reshape([-1, token_pooling.shape[-1], dim])
-        if self.adapter_config.pooling_attention_mask:
-            attn_mask = valid.reshape([-1, 1, 1, valid.shape[-1]])
-            denom = valid.view(-1, to_pool.shape[-2]).float().sum(-1)
-            denom = torch.where(denom == 0, 1, denom)
-            query = to_pool.sum(-2, keepdim=True) / denom[:, None, None].to(
-                to_pool.dtype
-            )
-        else:
-            attn_mask = None
-            query = to_pool.mean(-2, keepdim=True)
+        attn_mask = valid if self.adapter_config.pooling_attention_mask else None
 
         pooled_features = self.image_pooling_2d(query, to_pool, attn_mask=attn_mask)
         pooled_features = pooled_features.reshape(
@@ -850,43 +868,8 @@ class Molmo2VisionBackbone(nn.Module, SupportsQuant):
         ]
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        stacked_params_mapping = [
-            # (param_name, shard_name, shard_id)
-            ("merged_qkv", "wq", "q"),
-            ("merged_qkv", "wk", "k"),
-            ("merged_qkv", "wv", "v"),
-            ("merged_kv", "k_proj", 0),
-            ("merged_kv", "v_proj", 1),
-            ("merged_linear", "gate_proj", 0),
-            ("merged_linear", "up_proj", 1),
-        ]
-        params_dict = dict(self.named_parameters())
-        loaded_params: set[str] = set()
-
-        for name, loaded_weight in weights:
-            for param_name, weight_name, shard_id in stacked_params_mapping:
-                if weight_name not in name:
-                    continue
-                name = name.replace(weight_name, param_name)
-                # Skip loading extra bias for GPTQ models.
-                if name.endswith(".bias") and name not in params_dict:
-                    continue
-                if is_pp_missing_parameter(name, self):
-                    continue
-                param = params_dict[name]
-                weight_loader = param.weight_loader
-                weight_loader(param, loaded_weight, shard_id)
-                break
-            else:
-                if name.endswith(".bias") and name not in params_dict:
-                    continue
-                if is_pp_missing_parameter(name, self):
-                    continue
-                param = params_dict[name]
-                weight_loader = getattr(param, "weight_loader", default_weight_loader)
-                weight_loader(param, loaded_weight)
-            loaded_params.add(name)
-        return loaded_params
+        loader = AutoWeightsLoader(self)
+        return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 
 
 class Molmo2Attention(nn.Module):
@@ -988,12 +971,15 @@ class Molmo2Attention(nn.Module):
         q: torch.Tensor,
         k: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        assert self.q_norm is not None
+        assert self.k_norm is not None
         if self.tp_size > 1:
             q = tensor_model_parallel_all_gather(q.contiguous())
             k = tensor_model_parallel_all_gather(k.contiguous())
         q = self.q_norm(q)
         k = self.k_norm(k)
         if self.tp_size > 1:
+            assert self.tp_rank is not None
             splitter = partial(split_tensor_along_last_dim, num_partitions=self.tp_size)
             q = splitter(q)[self.tp_rank]
             k = splitter(k)[self.tp_rank]
@@ -1217,7 +1203,7 @@ class Molmo2TextModel(nn.Module, SupportsQuant):
 
     def forward(
         self,
-        input_ids: torch.Tensor,
+        input_ids: torch.Tensor | None,
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
@@ -1253,20 +1239,7 @@ class Molmo2TextModel(nn.Module, SupportsQuant):
         return hidden_states
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        params_dict = dict(self.named_parameters())
-        loaded_params: set[str] = set()
-
-        for name, loaded_weight in weights:
-            if name.endswith(".bias") and name not in params_dict:
-                continue
-            if is_pp_missing_parameter(name, self):
-                continue
-
-            param = params_dict[name]
-            weight_loader = getattr(param, "weight_loader", default_weight_loader)
-            weight_loader(param, loaded_weight)
-            loaded_params.add(name)
-        return loaded_params
+        return AutoWeightsLoader(self).load_weights(weights)
 
 
 def get_patches_grid_size(
@@ -1332,28 +1305,33 @@ def get_image_size(image: ImageInput) -> ImageSize:
         raise ValueError(f"Unknown image type: {type(image)}")
 
 
-def exif_tranpose(
+def exif_transpose(
     images: ImageInput | None,
 ) -> ImageInput | None:
     if images is None:
         return None
     if images is not None and isinstance(images, (list, tuple)):
         images = [
-            exif_tranpose(img) if isinstance(img, Image) else img for img in images
+            exif_transpose(img) if isinstance(img, Image) else img for img in images
         ]
     elif images is not None and isinstance(images, Image):
-        images = ImageOps.exif_transpose(images)
+        images = normalize_image(images)
     return images
 
 
 def build_flat_image_bool_length(
     image_grids: torch.LongTensor,
-    image_patch_id: int,
-    low_res_image_start_id: int,
-    image_start_id: int,
-    image_col_id: int,
-    image_end_id: int,
+    hf_config: PreTrainedConfig,
+    image_use_col_tokens: bool = True,
+    use_single_crop_col_tokens: bool | None = None,
+    use_single_crop_start_token: bool = True,
 ) -> tuple[torch.LongTensor, torch.LongTensor]:
+    image_patch_id = hf_config.image_patch_id
+    low_res_image_start_id = hf_config.low_res_image_start_token_id
+    image_start_id = hf_config.image_start_token_id
+    image_col_id = hf_config.image_col_id
+    image_end_id = hf_config.image_end_token_id
+
     device = image_grids.device
     B = image_grids.shape[0]
 
@@ -1362,7 +1340,17 @@ def build_flat_image_bool_length(
     h = image_grids[:, 2]
     w = image_grids[:, 3]
 
-    lengths = resized_h * resized_w + h * (w + 1) + 4  # [B]
+    low_res_use_col_tokens = (
+        image_use_col_tokens
+        if use_single_crop_col_tokens is None
+        else use_single_crop_col_tokens
+    )
+    low_res_extra = int(low_res_use_col_tokens)
+    high_res_extra = int(image_use_col_tokens)
+
+    lengths = (
+        resized_h * (resized_w + low_res_extra) + h * (w + high_res_extra) + 4
+    )  # [B]
     total_len = int(lengths.sum().item())
 
     flat = torch.empty(total_len, dtype=torch.long, device=device)
@@ -1372,16 +1360,24 @@ def build_flat_image_bool_length(
         resized_h_i, resized_w_i, h_i, w_i = image_grids[i].tolist()
         L_i = int(lengths[i].item())
 
-        num_low_res_patches = resized_h_i * resized_w_i
-
         idx = offset
 
-        flat[idx] = low_res_image_start_id
+        flat[idx] = (
+            low_res_image_start_id if use_single_crop_start_token else image_start_id
+        )
         idx += 1
 
-        if num_low_res_patches > 0:
-            flat[idx : idx + num_low_res_patches] = image_patch_id
-            idx += num_low_res_patches
+        low_res_block_len = resized_w_i + low_res_extra
+        if low_res_block_len > 0 and resized_h_i > 0:
+            line = torch.empty(low_res_block_len, dtype=torch.long, device=device)
+            if resized_w_i > 0:
+                line[:resized_w_i] = image_patch_id
+            if low_res_use_col_tokens:
+                line[resized_w_i] = image_col_id
+
+            block = line.repeat(resized_h_i)
+            flat[idx : idx + resized_h_i * low_res_block_len] = block
+            idx += resized_h_i * low_res_block_len
 
         flat[idx] = image_end_id
         idx += 1
@@ -1389,12 +1385,13 @@ def build_flat_image_bool_length(
         flat[idx] = image_start_id
         idx += 1
 
-        block_len = w_i + 1
+        block_len = w_i + high_res_extra
         if block_len > 0 and h_i > 0:
             line = torch.empty(block_len, dtype=torch.long, device=device)
             if w_i > 0:
                 line[:w_i] = image_patch_id
-            line[w_i] = image_col_id
+            if image_use_col_tokens:
+                line[w_i] = image_col_id
 
             block = line.repeat(h_i)
             flat[idx : idx + h_i * block_len] = block
@@ -1412,10 +1409,12 @@ def build_flat_image_bool_length(
 
 def build_flat_video_bool_length(
     video_grids: torch.LongTensor,
-    image_patch_id: int,
-    frame_start_id: int,
-    frame_end_id: int,
+    hf_config: PreTrainedConfig,
 ) -> tuple[torch.LongTensor, torch.LongTensor]:
+    image_patch_id = hf_config.image_patch_id
+    frame_start_id = hf_config.frame_start_token_id
+    frame_end_id = hf_config.frame_end_token_id
+
     device = video_grids.device
     B = video_grids.shape[0]
 
@@ -1450,321 +1449,12 @@ def build_flat_video_bool_length(
     return flat, lengths
 
 
-class Molmo2ProcessorWrapper:
-    """
-    Wraps :class:`Molmo2Processor` so that it can be called directly.
-    """
-
-    def __init__(self, processor: ProcessorMixin, hf_config: PretrainedConfig):
-        super().__init__()
-
-        self.processor = processor
-        self.hf_config = hf_config
-
-    @cached_property
-    def vocab(self) -> dict[str, int]:
-        return self.processor.tokenizer.vocab  # type: ignore
-
-    @cached_property
-    def max_crops(self) -> int:
-        image_processor = self.processor.image_processor  # type: ignore
-
-        max_crops = image_processor.max_crops
-        assert isinstance(max_crops, int)
-
-        return max_crops
-
-    @cached_property
-    def image_pooling_h(self) -> int:
-        image_processor = self.processor.image_processor  # type: ignore
-
-        image_pooling_h = image_processor.pooling_size[0]
-        assert isinstance(image_pooling_h, int)
-
-        return image_pooling_h
-
-    @cached_property
-    def image_pooling_w(self) -> int:
-        image_processor = self.processor.image_processor  # type: ignore
-
-        image_pooling_w = image_processor.pooling_size[1]
-        assert isinstance(image_pooling_w, int)
-
-        return image_pooling_w
-
-    @cached_property
-    def video_pooling_h(self) -> int:
-        video_processor = self.processor.video_processor  # type: ignore
-
-        video_pooling_h = video_processor.pooling_size[0]
-        assert isinstance(video_pooling_h, int)
-
-        return video_pooling_h
-
-    @cached_property
-    def video_pooling_w(self) -> int:
-        video_processor = self.processor.video_processor  # type: ignore
-
-        video_pooling_w = video_processor.pooling_size[1]
-        assert isinstance(video_pooling_w, int)
-
-        return video_pooling_w
-
-    @cached_property
-    def base_image_input_size(self) -> tuple[int, int]:
-        if getattr(self.processor, "image_processor", None) is not None:
-            processor = self.processor.image_processor  # type: ignore
-        else:
-            processor = self.processor.video_processor  # type: ignore
-
-        base_image_input_size = (processor.size["height"], processor.size["width"])
-
-        return base_image_input_size
-
-    @cached_property
-    def image_patch_size(self) -> int:
-        if getattr(self.processor, "image_processor", None) is not None:
-            processor = self.processor.image_processor  # type: ignore
-        else:
-            processor = self.processor.video_processor  # type: ignore
-
-        image_patch_size = processor.patch_size
-        assert isinstance(image_patch_size, int)
-
-        return image_patch_size
-
-    @cached_property
-    def overlap_margins(self) -> tuple[int, int]:
-        image_processor = self.processor.image_processor  # type: ignore
-
-        left_margin, right_margin = image_processor.overlap_margins
-        assert isinstance(left_margin, int)
-        assert isinstance(right_margin, int)
-
-        return left_margin, right_margin
-
-    @cached_property
-    def bos_token(self) -> str:
-        return self.processor.tokenizer.bos_token or self.processor.tokenizer.eos_token
-
-    @cached_property
-    def image_patch_id(self) -> int:
-        return self.hf_config.image_patch_id
-
-    @cached_property
-    def im_col_id(self) -> int:
-        return self.hf_config.image_col_id
-
-    @cached_property
-    def im_start_id(self) -> int:
-        return self.hf_config.image_start_token_id
-
-    @cached_property
-    def im_end_id(self) -> int:
-        return self.hf_config.image_end_token_id
-
-    @cached_property
-    def low_res_im_start_id(self) -> int:
-        return self.hf_config.low_res_image_start_token_id
-
-    @cached_property
-    def frame_start_id(self) -> int:
-        return self.hf_config.frame_start_token_id
-
-    @cached_property
-    def frame_end_id(self) -> int:
-        return self.hf_config.frame_end_token_id
-
-    @cached_property
-    def im_low_res_id(self) -> int:
-        return self.hf_config.image_low_res_id
-
-    @cached_property
-    def image_placeholder_id(self) -> int:
-        return self.vocab[IMAGE_PROMPT]
-
-    @cached_property
-    def video_placeholder_id(self) -> int:
-        return self.vocab[VIDEO_PROMPT]
-
-    @cached_property
-    def image_token_ids(self) -> list[int]:
-        return [
-            self.image_patch_id,
-            self.im_col_id,
-            self.im_start_id,
-            self.low_res_im_start_id,
-            self.frame_start_id,
-            self.im_end_id,
-            self.frame_end_id,
-            self.im_low_res_id,
-        ]
-
-    def select_tiling(
-        self,
-        *,
-        image_height: int,
-        image_width: int,
-    ) -> tuple[int, int]:
-        max_crops = self.max_crops
-        left_margin, right_margin = self.overlap_margins
-        base_image_input_size = self.base_image_input_size
-        base_image_input_d = self.image_patch_size
-
-        total_margin_pixels = base_image_input_d * (right_margin + left_margin)
-        crop_patches = base_image_input_size[0] // base_image_input_d
-        crop_window_patches = crop_patches - (right_margin + left_margin)
-        crop_window_size = crop_window_patches * base_image_input_d
-        tiling_h, tiling_w = select_tiling(
-            height=image_height - total_margin_pixels,
-            width=image_width - total_margin_pixels,
-            patch_size=crop_window_size,
-            max_num_patches=max_crops,
-        )
-
-        return tiling_h, tiling_w
-
-    def get_base_grid_size(self, is_video: bool) -> tuple[int, int]:
-        base_image_input_size = self.base_image_input_size
-
-        return get_patches_grid_size(
-            image_h=base_image_input_size[0],
-            image_w=base_image_input_size[1],
-            patch_size=self.image_patch_size,
-            pool_h=self.video_pooling_h if is_video else self.image_pooling_h,
-            pool_w=self.video_pooling_w if is_video else self.image_pooling_w,
-        )
-
-    def get_patches_grid_size(
-        self,
-        *,
-        image_height: int,
-        image_width: int,
-    ) -> tuple[int, int]:
-        left_margin, right_margin = self.overlap_margins
-        base_image_input_size = self.base_image_input_size
-        base_image_input_d = self.image_patch_size
-
-        total_margin_pixels = base_image_input_d * (right_margin + left_margin)
-        crop_patches = base_image_input_size[0] // base_image_input_d
-        crop_window_patches = crop_patches - (right_margin + left_margin)
-        crop_window_size = crop_window_patches * base_image_input_d
-
-        tiling_h, tiling_w = self.select_tiling(
-            image_height=image_height,
-            image_width=image_width,
-        )
-
-        h, w = [
-            tiling_h * crop_window_size + total_margin_pixels,
-            tiling_w * crop_window_size + total_margin_pixels,
-        ]
-        nrows, ncols = get_patches_grid_size(
-            image_h=h,
-            image_w=w,
-            patch_size=base_image_input_d,
-            pool_h=self.image_pooling_h,
-            pool_w=self.image_pooling_w,
-        )
-
-        return nrows, ncols
-
-    def __call__(
-        self,
-        text: TextInput | list[TextInput] | None = None,
-        images: ImageInput | None = None,
-        videos: VideoInput | None = None,
-        return_tensors: str | TensorType = None,
-        **kwargs: object,
-    ) -> BatchFeature:
-        inputs = [text]
-        images = exif_tranpose(images)
-        if getattr(self.processor, "image_processor", None) is not None:
-            inputs.append(images)
-        if getattr(self.processor, "video_processor", None) is not None:
-            inputs.append(videos)
-        outputs = self.processor(  # type: ignore
-            *inputs,
-            return_tensors=return_tensors,
-            **kwargs,
-        )
-
-        # revert insert bos token
-        if outputs["input_ids"][0, 0] == self.vocab[self.bos_token]:
-            outputs["input_ids"] = outputs["input_ids"][:, 1:]
-
-        if images is None:
-            images = []
-        if not isinstance(images, list):
-            images = [images]
-
-        if videos is None:
-            videos = []
-        if not isinstance(videos, list):
-            videos = [videos]
-
-        assert len(videos) in {0, 1}, "At most one video is supported for Molmo2"
-
-        _attention_mask: torch.Tensor = outputs.pop("attention_mask")
-        _token_type_ids: torch.Tensor = outputs.pop("token_type_ids", None)
-
-        if len(images) > 0:
-            # For each image: tiling_h * tiling_w + global view
-            num_crops = []
-            for image in images:
-                image_size = get_image_size(image)
-                tiling = self.select_tiling(
-                    image_height=image_size.height,
-                    image_width=image_size.width,
-                )
-                num_crops.append(np.prod(tiling) + 1)
-
-            assert sum(num_crops) == len(outputs["pixel_values"])
-            assert sum(num_crops) == outputs["image_num_crops"].sum().item()
-            image_grids: torch.Tensor = outputs.pop("image_grids")
-            image_num_pooled_patches: torch.Tensor = image_grids[:, :2].prod(
-                dim=1
-            ) + image_grids[:, 2:].prod(dim=1)
-            outputs["image_num_pooled_patches"] = image_num_pooled_patches
-            n_patches = outputs["pixel_values"].shape[1]
-            outputs["image_num_patches"] = outputs["image_num_crops"] * n_patches
-            image_tokens, num_image_tokens = build_flat_image_bool_length(
-                image_grids,
-                self.image_patch_id,
-                self.low_res_im_start_id,
-                self.im_start_id,
-                self.im_col_id,
-                self.im_end_id,
-            )
-            outputs["image_tokens"] = image_tokens
-            outputs["num_image_tokens"] = num_image_tokens
-
-        if len(videos) > 0:
-            video_grids: torch.Tensor = outputs.pop("video_grids")
-            assert video_grids[:, 0].sum() == len(outputs["pixel_values_videos"])
-            outputs["video_num_crops"] = video_grids[:, 0]
-            outputs["video_num_pooled_patches"] = video_grids.prod(dim=1)
-            n_patches = outputs["pixel_values_videos"].shape[1]
-            outputs["video_num_patches"] = outputs["video_num_crops"] * n_patches
-            video_tokens, num_video_tokens = build_flat_video_bool_length(
-                video_grids,
-                self.image_patch_id,
-                self.frame_start_id,
-                self.frame_end_id,
-            )
-            outputs["video_tokens"] = video_tokens
-            outputs["num_video_tokens"] = num_video_tokens
-
-        return BatchFeature(outputs)
-
-
 def get_candidate_target_fps(
     video_fps: int | float,
     sampling_fps: int | float,
     max_fps: int | float = _MAX_VIDEO_FPS,
 ) -> list[float]:
-    """
-    Return the subset of `video_fps` factors that remain multiples
+    """Return the subset of `video_fps` factors that remain multiples
     of `sampling_fps`.
 
     Examples:
@@ -1779,6 +1469,7 @@ def get_candidate_target_fps(
             ...
         ValueError: sampling_fps=2 must divide video_fps=5 to produce
             consistent frame steps.
+
     """
     video_fps = int(video_fps)
     sampling_fps = int(sampling_fps)
@@ -1813,9 +1504,7 @@ def get_target_fps(
     frame_sample_mode: str,
     candidate_target_fps: list[float],
 ) -> float | None:
-    """
-    Get the target fps that best spans the video and has the most frames sampled
-    """
+    """Get the target fps that best spans the video and has the most frames sampled."""
     num_frames_sampled = 0
     selected_target_fps = None
     for target_fps in candidate_target_fps:
@@ -1861,39 +1550,107 @@ def get_frame_times_and_chosen_fps(
 
 
 class Molmo2ProcessingInfo(BaseProcessingInfo):
-    def get_hf_processor(self, **kwargs: object) -> Molmo2ProcessorWrapper:
-        processor = self.ctx.get_hf_processor(**kwargs)
-        hf_config = self.ctx.get_hf_config()
-        return Molmo2ProcessorWrapper(processor, hf_config)
+    def get_data_parser(self):
+        return MultiModalDataParser(
+            video_needs_metadata=True,
+            expected_hidden_size=self._get_expected_hidden_size(),
+        )
 
     def get_supported_mm_limits(self) -> Mapping[str, int | None]:
         return {"image": None, "video": 1}
+
+    def select_tiling(
+        self,
+        *,
+        image_width: int,
+        image_height: int,
+        image_processor: BaseImageProcessor,
+    ) -> tuple[int, int]:
+        max_crops = image_processor.max_crops
+        left_margin, right_margin = image_processor.overlap_margins
+        base_image_input_d = image_processor.patch_size
+
+        total_margin_pixels = base_image_input_d * (right_margin + left_margin)
+        crop_patches = image_processor.size["height"] // base_image_input_d
+        crop_window_patches = crop_patches - (right_margin + left_margin)
+        crop_window_size = crop_window_patches * base_image_input_d
+        tiling_h, tiling_w = select_tiling(
+            height=image_height - total_margin_pixels,
+            width=image_width - total_margin_pixels,
+            patch_size=crop_window_size,
+            max_num_patches=max_crops,
+        )
+
+        return tiling_w, tiling_h
+
+    def get_base_grid_size(
+        self,
+        image_processor: BaseImageProcessor | BaseVideoProcessor,
+    ) -> tuple[int, int]:
+        nrows, ncols = get_patches_grid_size(
+            image_h=image_processor.size["height"],
+            image_w=image_processor.size["width"],
+            patch_size=image_processor.patch_size,
+            pool_h=image_processor.pooling_size[0],
+            pool_w=image_processor.pooling_size[1],
+        )
+
+        return ncols, nrows
+
+    def get_patches_grid_size(
+        self,
+        *,
+        image_width: int,
+        image_height: int,
+        image_processor: BaseImageProcessor,
+    ) -> tuple[int, int]:
+        left_margin, right_margin = image_processor.overlap_margins
+        base_image_input_d = image_processor.patch_size
+
+        total_margin_pixels = base_image_input_d * (right_margin + left_margin)
+        crop_patches = image_processor.size["height"] // base_image_input_d
+        crop_window_patches = crop_patches - (right_margin + left_margin)
+        crop_window_size = crop_window_patches * base_image_input_d
+
+        tiling_w, tiling_h = self.select_tiling(
+            image_height=image_height,
+            image_width=image_width,
+            image_processor=image_processor,
+        )
+
+        nrows, ncols = get_patches_grid_size(
+            image_h=tiling_h * crop_window_size + total_margin_pixels,
+            image_w=tiling_w * crop_window_size + total_margin_pixels,
+            patch_size=base_image_input_d,
+            pool_h=image_processor.pooling_size[0],
+            pool_w=image_processor.pooling_size[1],
+        )
+
+        return ncols, nrows
 
     def get_num_image_tokens(
         self,
         *,
         image_height: int,
         image_width: int,
-        processor: Molmo2ProcessorWrapper | None = None,
+        processor: ProcessorMixin,
     ) -> int:
-        if processor is None:
-            processor = self.get_hf_processor()
+        image_processor = processor.image_processor
 
-        hf_processor = processor.processor  # type: ignore
-
-        resize_nrows, resize_cols = processor.get_base_grid_size(is_video=False)
+        resize_ncols, resize_nrows = self.get_base_grid_size(image_processor)
         # start/end tokens + image patch token + col tokens
-        if hf_processor.use_single_crop_col_tokens is not None:
-            use_col_tokens = hf_processor.use_single_crop_col_tokens
+        if processor.use_single_crop_col_tokens is not None:
+            use_col_tokens = processor.use_single_crop_col_tokens
         else:
-            use_col_tokens = hf_processor.image_use_col_tokens
-        extra = 2 + resize_nrows * (resize_cols + int(use_col_tokens))
-        overlap_nrows, overlap_ncols = processor.get_patches_grid_size(
+            use_col_tokens = processor.image_use_col_tokens
+        extra = 2 + resize_nrows * (resize_ncols + int(use_col_tokens))
+        overlap_ncols, overlap_nrows = self.get_patches_grid_size(
             image_height=image_height,
             image_width=image_width,
+            image_processor=image_processor,
         )
         joint = 2 + overlap_nrows * (
-            overlap_ncols + int(hf_processor.image_use_col_tokens)
+            overlap_ncols + int(processor.image_use_col_tokens)
         )
 
         return extra + joint
@@ -1902,31 +1659,28 @@ class Molmo2ProcessingInfo(BaseProcessingInfo):
         self,
         *,
         num_frames: int,
-        processor: Molmo2ProcessorWrapper | None = None,
+        processor: ProcessorMixin,
     ) -> int:
-        if processor is None:
-            processor = self.get_hf_processor()
+        video_processor = processor.video_processor
 
-        resize_nrows, resize_cols = processor.get_base_grid_size(is_video=True)
+        resize_ncols, resize_nrows = self.get_base_grid_size(video_processor)
         # start/end tokens
-        extra = 2 + resize_nrows * (
-            resize_cols + int(processor.processor.video_use_col_tokens)
-        )
+        extra = 2 + resize_nrows * (resize_ncols + int(processor.video_use_col_tokens))
         return num_frames * extra
 
     def get_image_size_with_most_features(self) -> ImageSize:
         processor = self.get_hf_processor()
+        image_processor = processor.image_processor
 
-        left_margin, right_margin = processor.overlap_margins
-        base_image_input_size = processor.base_image_input_size
-        base_image_input_d = processor.image_patch_size
+        left_margin, right_margin = image_processor.overlap_margins
+        base_image_input_d = image_processor.patch_size
 
         total_margin_pixels = base_image_input_d * (right_margin + left_margin)
-        crop_patches = base_image_input_size[0] // base_image_input_d
+        crop_patches = image_processor.size["height"] // base_image_input_d
         crop_window_patches = crop_patches - (right_margin + left_margin)
         crop_window_size = crop_window_patches * base_image_input_d
 
-        tilings = get_candidate_tilings(processor.max_crops)
+        tilings = get_candidate_tilings(image_processor.max_crops)
         largest_feature_size, largest_feature_pinpoint = 0, None
 
         for hr, wr in tilings:
@@ -1934,7 +1688,9 @@ class Molmo2ProcessingInfo(BaseProcessingInfo):
             width = wr * crop_window_size + total_margin_pixels
 
             feat_size = self.get_num_image_tokens(
-                image_height=height, image_width=width, processor=processor
+                image_height=height,
+                image_width=width,
+                processor=processor,
             )
             if feat_size > largest_feature_size:
                 largest_feature_size = feat_size
@@ -1945,8 +1701,15 @@ class Molmo2ProcessingInfo(BaseProcessingInfo):
 
         return largest_feature_pinpoint
 
-    def _get_max_video_frames(self, max_tokens: int) -> int:
-        num_tokens_per_frame = self.get_num_video_tokens(num_frames=1)
+    def _get_max_video_frames(
+        self,
+        max_tokens: int,
+        processor: ProcessorMixin,
+    ) -> int:
+        num_tokens_per_frame = self.get_num_video_tokens(
+            num_frames=1,
+            processor=processor,
+        )
         max_frames = max_tokens // num_tokens_per_frame
         return max(max_frames, 1)
 
@@ -1955,10 +1718,12 @@ class Molmo2ProcessingInfo(BaseProcessingInfo):
         seq_len: int,
         mm_counts: Mapping[str, int],
     ) -> int:
-        video_processor = self.get_hf_processor().processor.video_processor
+        processor = self.get_hf_processor()
+        video_processor = processor.video_processor
+
         num_frames = video_processor.num_frames
         max_videos = mm_counts.get("video", 0)
-        max_total_frames = self._get_max_video_frames(seq_len)
+        max_total_frames = self._get_max_video_frames(seq_len, processor)
         max_frames_per_video = min(
             max_total_frames // max(max_videos, 1),
             num_frames,
@@ -2031,7 +1796,9 @@ class Molmo2ProcessingInfo(BaseProcessingInfo):
         metadata: dict[str, Any],
         do_sample_frames: bool | None = None,
     ) -> list[float]:
-        video_processor = self.get_hf_processor().processor.video_processor
+        processor = self.get_hf_processor()
+        video_processor = processor.video_processor
+
         # metadata["fps"] refers to the true fps of the input video.
         video_fps = metadata["fps"]
         frames_indices = metadata.get("frames_indices")
@@ -2083,7 +1850,7 @@ class Molmo2DummyInputsBuilder(BaseDummyInputsBuilder[Molmo2ProcessingInfo]):
         self,
         seq_len: int,
         mm_counts: Mapping[str, int],
-        mm_options: Mapping[str, BaseDummyOptions] | None = None,
+        mm_options: MultiModalDummyOptions,
     ) -> MultiModalDataDict:
         num_images = mm_counts.get("image", 0)
         num_videos = mm_counts.get("video", 0)
@@ -2094,26 +1861,23 @@ class Molmo2DummyInputsBuilder(BaseDummyInputsBuilder[Molmo2ProcessingInfo]):
         if num_images > 0:
             target_width, target_height = self.info.get_image_size_with_most_features()
 
-            image_overrides = mm_options.get("image") if mm_options else None
-
             dummy_images = self._get_dummy_images(
                 width=target_width,
                 height=target_height,
                 num_images=num_images,
-                overrides=image_overrides,
+                overrides=mm_options.get("image"),
             )
 
         if num_videos > 0:
             processor = self.info.get_hf_processor()
-            base_image_input_size = processor.base_image_input_size
+            video_size = processor.video_processor.size
             target_num_frames = self.info.get_num_frames_with_most_features(
                 seq_len, mm_counts
             )
 
-            video_overrides = mm_options.get("video") if mm_options else None
+            video_overrides = mm_options.get("video")
 
             if video_overrides:
-                assert isinstance(video_overrides, VideoDummyOptions)
                 num_frames_override = video_overrides.num_frames
                 if num_frames_override:
                     if num_frames_override > target_num_frames:
@@ -2130,10 +1894,11 @@ class Molmo2DummyInputsBuilder(BaseDummyInputsBuilder[Molmo2ProcessingInfo]):
                             num_frames_override,
                         )
                     target_num_frames = min(target_num_frames, num_frames_override)
+                    target_num_frames = max(target_num_frames, 2)
 
             dummy_videos = self._get_dummy_videos(
-                width=base_image_input_size[1],
-                height=base_image_input_size[0],
+                width=video_size["width"],
+                height=video_size["height"],
                 num_frames=target_num_frames,
                 num_videos=num_videos,
             )
@@ -2150,54 +1915,85 @@ class Molmo2DummyInputsBuilder(BaseDummyInputsBuilder[Molmo2ProcessingInfo]):
         height: int,
         num_frames: int,
         num_videos: int,
+        overrides: VideoDummyOptions | None = None,
     ) -> list[VideoItem]:
-        video = np.full((num_frames, height, width, 3), 255, dtype=np.uint8)
-        video_items = []
-        for i in range(num_videos):
-            video_metadata = {
+        videos = super()._get_dummy_videos(
+            width=width,
+            height=height,
+            num_frames=num_frames,
+            num_videos=num_videos,
+            overrides=overrides,
+        )
+        videos = [v.copy() for v in videos]
+
+        video_items: list[VideoItem] = []
+        for video in videos:
+            video_num_frames = video.shape[0]
+            video_metadata: dict[str, int | float | str | bool | list[int]] = {
                 "fps": 2.0,
-                "duration": num_frames / 2.0,
-                "total_num_frames": num_frames,
-                "frames_indices": list(range(num_frames)),
+                "duration": video_num_frames / 2.0,
+                "total_num_frames": video_num_frames,
+                "frames_indices": list(range(video_num_frames)),
                 "video_backend": "decord",
                 "do_sample_frames": False,
                 "height": height,
                 "width": width,
             }
-            video_item = (video.copy(), video_metadata)
-            video_items.append(video_item)
+            video_items.append((video, video_metadata))
+
         return video_items
 
 
 class Molmo2MultiModalProcessor(BaseMultiModalProcessor[Molmo2ProcessingInfo]):
-    def _apply_hf_processor_tokens_only(
-        self,
-        prompt_tokens: list[int],
-    ) -> list[int]:
+    def _get_hf_mm_text(self, mm_counts: Mapping[str, int]) -> str:
+        return self.dummy_inputs.get_dummy_text(mm_counts)
+
+    def _postprocess_prompt(self, prompt: list[int]) -> list[int]:
         processor = self.info.get_hf_processor()
-        tokenizer = processor.processor.tokenizer
+        tokenizer = processor.tokenizer
         bos_token_id = tokenizer.bos_token_id or tokenizer.eos_token_id
 
-        if len(prompt_tokens) > 0 and prompt_tokens[0] != bos_token_id:
+        if len(prompt) == 0 or prompt[0] != bos_token_id:
             # Prepend the bos token to the prompt tokens
-            prompt_tokens = [bos_token_id] + prompt_tokens
+            prompt = [bos_token_id] + prompt
 
-        return prompt_tokens
+        return prompt
 
-    def _get_data_parser(self) -> MultiModalDataParser:
-        return MultiModalDataParser(video_needs_metadata=True)
-
-    def _call_hf_processor(
+    def _apply_hf_processor_main(
         self,
-        prompt: str,
-        mm_data: Mapping[str, object],
-        mm_kwargs: Mapping[str, object],
-        tok_kwargs: Mapping[str, object],
+        mm_items: MultiModalDataItems,
+        hf_kwargs: Mapping[str, object],
     ) -> BatchFeature:
-        mm_data = dict(mm_data)
-        processor = self.info.get_hf_processor(**mm_kwargs)
+        hf_data, hf_kwargs, passthrough_data = self._get_hf_mm_inputs(
+            mm_items, hf_kwargs
+        )
 
-        if videos := mm_data.pop("videos", []):
+        if not hf_data:
+            return self._finalize_hf_mm_data(hf_data, hf_kwargs, passthrough_data)
+
+        prompt_text = hf_data.pop("text")
+        assert isinstance(prompt_text, str)
+
+        hf_config = self.info.get_hf_config()
+        hf_processor = self.info.get_hf_processor(**hf_kwargs)
+
+        def patched_call(text=None, images=None, videos=None, **kwargs) -> BatchFeature:
+            res = hf_processor(text=text, images=images, videos=videos, **kwargs)
+
+            # Molmo2Processor.insert_bos results in float outputs
+            # if the input text is empty
+            if not text:
+                res["input_ids"] = res["input_ids"].long()
+
+            return res
+
+        tokenizer = hf_processor.tokenizer
+        image_processor = hf_processor.image_processor
+
+        if videos := hf_data.pop("videos", []):
+            assert isinstance(videos, Sequence)
+            bos_token_id = tokenizer.bos_token_id or tokenizer.eos_token_id
+
             pixel_values_videos_lst = []
             video_token_pooling_lst = []
             video_num_crops_lst = []
@@ -2207,19 +2003,23 @@ class Molmo2MultiModalProcessor(BaseMultiModalProcessor[Molmo2ProcessingInfo]):
             num_video_tokens_lst = []
 
             for item in videos:
+                assert isinstance(item, tuple) and len(item) == 2
                 video_array, metadata = item
+                assert isinstance(metadata, Mapping)
 
                 # NOTE: metadata.frames_indices indicates
                 # the sampled frames indices of pre-sampled videos, which is
                 # used to calculate the timestamps. Make sure that
-                # do_sample_frames in mm_kwargs is false for presampled videos.
+                # do_sample_frames in hf_kwargs is false for
+                # presampled videos.
 
-                # NOTE: a copy of mm_kwargs is created to update do_sample_frames,
-                # otherwise mm_hash for the object will be incorrect.
-                video_mm_kwargs = dict(**mm_kwargs)
+                # NOTE: a copy of hf_kwargs is created to update
+                # do_sample_frames, otherwise mm_hash for the object will be
+                # incorrect.
+                video_mm_kwargs = dict(**hf_kwargs)
                 if "do_sample_frames" not in video_mm_kwargs:
                     # molmo_utils already has "do_sample_frames" in
-                    # mm_kwargs, don't overwrite it.
+                    # hf_kwargs, don't overwrite it.
                     video_mm_kwargs["do_sample_frames"] = metadata.get(
                         "do_sample_frames", False
                     )
@@ -2232,18 +2032,32 @@ class Molmo2MultiModalProcessor(BaseMultiModalProcessor[Molmo2ProcessingInfo]):
                 video_mm_data["videos"] = [[video_array]]
                 video_mm_data["video_metadata"] = [[metadata]]
 
-                video_outputs = super()._call_hf_processor(
-                    prompt=VIDEO_PROMPT,
-                    mm_data=video_mm_data,
-                    mm_kwargs=video_mm_kwargs,
-                    tok_kwargs=tok_kwargs,
+                video_outputs = self.info.ctx.call_hf_processor(
+                    patched_call,
+                    dict(text=VIDEO_PROMPT, **video_mm_data),
+                    video_mm_kwargs,
                 )
+
                 input_ids = video_outputs.pop("input_ids")
-                video_string = processor.processor.tokenizer.batch_decode(input_ids)[0]
-                prompt = prompt.replace(
-                    VIDEO_PROMPT,
-                    video_string,
-                    1,
+                if input_ids[0, 0] == bos_token_id:
+                    input_ids = input_ids[:, 1:]
+
+                video_string = tokenizer.batch_decode(input_ids)[0]
+                prompt_text = prompt_text.replace(VIDEO_PROMPT, video_string, 1)
+
+                video_grids = video_outputs.pop("video_grids")
+                assert video_grids[:, 0].sum() == len(
+                    video_outputs["pixel_values_videos"]
+                )
+
+                video_outputs["video_num_crops"] = video_grids[:, 0]
+                video_outputs["video_num_pooled_patches"] = video_grids.prod(dim=1)
+                n_patches = video_outputs["pixel_values_videos"].shape[1]
+                video_outputs["video_num_patches"] = (
+                    video_outputs["video_num_crops"] * n_patches
+                )
+                (video_outputs["video_tokens"], video_outputs["num_video_tokens"]) = (
+                    build_flat_video_bool_length(video_grids, hf_config)
                 )
 
                 pixel_values_videos_lst.append(video_outputs["pixel_values_videos"])
@@ -2256,7 +2070,7 @@ class Molmo2MultiModalProcessor(BaseMultiModalProcessor[Molmo2ProcessingInfo]):
                 video_tokens_lst.append(video_outputs["video_tokens"])
                 num_video_tokens_lst.append(video_outputs["num_video_tokens"])
 
-            video_outputs = dict(
+            all_video_outputs = dict(
                 pixel_values_videos=torch.cat(pixel_values_videos_lst),
                 video_token_pooling=torch.cat(video_token_pooling_lst),
                 video_num_crops=torch.cat(video_num_crops_lst),
@@ -2266,30 +2080,61 @@ class Molmo2MultiModalProcessor(BaseMultiModalProcessor[Molmo2ProcessingInfo]):
                 num_video_tokens=torch.cat(num_video_tokens_lst),
             )
         else:
-            video_outputs = dict()
+            all_video_outputs = dict()
 
-        processed_outputs = super()._call_hf_processor(
-            prompt=prompt,
-            mm_data=mm_data,
-            mm_kwargs=mm_kwargs,
-            tok_kwargs=tok_kwargs,
+        processed_data = self.info.ctx.call_hf_processor(
+            patched_call,
+            dict(text=prompt_text, **hf_data),
+            hf_kwargs,
         )
 
-        bos_token_id = processor.vocab[processor.bos_token]
-        input_ids = processed_outputs["input_ids"]
-        # add bos token back to prompt start
-        if input_ids.numel() > 0 and input_ids[0, 0] != bos_token_id:
-            bos_token_id_tensor = torch.tensor(
-                [[bos_token_id]], device=input_ids.device, dtype=input_ids.dtype
+        if (images := hf_data.get("images")) is not None:
+            mm_items = self.info.parse_mm_data({"image": images}, validate=False)
+            parsed_images = mm_items.get_items("image", ImageProcessorItems)
+            image_sizes = [
+                parsed_images.get_image_size(i) for i in range(len(parsed_images))
+            ]
+
+            # For each image: tiling_h * tiling_w + global view
+            tilings = [
+                self.info.select_tiling(
+                    image_width=image_size.width,
+                    image_height=image_size.height,
+                    image_processor=image_processor,
+                )
+                for image_size in image_sizes
+            ]
+            num_crops = torch.tensor(tilings).prod(-1) + 1
+            assert sum(num_crops) == len(processed_data["pixel_values"])
+            assert sum(num_crops) == processed_data["image_num_crops"].sum().item()
+
+            image_grids = processed_data.pop("image_grids")
+            image_num_pooled_patches = image_grids[:, :2].prod(dim=1) + image_grids[
+                :, 2:
+            ].prod(dim=1)
+
+            processed_data["image_num_pooled_patches"] = image_num_pooled_patches
+            n_patches = processed_data["pixel_values"].shape[1]
+            processed_data["image_num_patches"] = (
+                processed_data["image_num_crops"] * n_patches
             )
-            processed_outputs["input_ids"] = torch.concat(
-                [bos_token_id_tensor, input_ids], dim=1
+            (
+                processed_data["image_tokens"],
+                processed_data["num_image_tokens"],
+            ) = build_flat_image_bool_length(
+                image_grids,
+                hf_config,
+                image_use_col_tokens=hf_processor.image_use_col_tokens,
+                use_single_crop_col_tokens=hf_processor.use_single_crop_col_tokens,
+                use_single_crop_start_token=hf_processor.use_single_crop_start_token,
             )
-        combined_outputs = dict(
-            processed_outputs,
-            **video_outputs,
+
+        processed_data.update(all_video_outputs)
+        processed_data.pop("input_ids")
+
+        return self._finalize_hf_mm_data(
+            hf_data, hf_kwargs, passthrough_data, processed_data
         )
-        return BatchFeature(combined_outputs)
 
     def _get_mm_fields_config(
         self,
@@ -2314,26 +2159,30 @@ class Molmo2MultiModalProcessor(BaseMultiModalProcessor[Molmo2ProcessingInfo]):
             image_token_pooling=MultiModalFieldConfig.flat_from_sizes(
                 "image", image_num_pooled_patches
             ),
-            image_num_crops=MultiModalFieldConfig.batched("image"),
-            image_num_pooled_patches=MultiModalFieldConfig.batched("image"),
-            image_num_patches=MultiModalFieldConfig.batched("image"),
+            image_num_crops=MultiModalFieldConfig.batched("image", keep_on_cpu=True),
+            image_num_pooled_patches=MultiModalFieldConfig.batched(
+                "image", keep_on_cpu=True
+            ),
+            image_num_patches=MultiModalFieldConfig.batched("image", keep_on_cpu=True),
             image_tokens=MultiModalFieldConfig.flat_from_sizes(
                 "image", num_image_tokens
             ),
-            num_image_tokens=MultiModalFieldConfig.batched("image"),
+            num_image_tokens=MultiModalFieldConfig.batched("image", keep_on_cpu=True),
             pixel_values_videos=MultiModalFieldConfig.flat_from_sizes(
                 "video", video_num_crops
             ),
             video_token_pooling=MultiModalFieldConfig.flat_from_sizes(
                 "video", video_num_pooled_patches
             ),
-            video_num_crops=MultiModalFieldConfig.batched("video"),
-            video_num_pooled_patches=MultiModalFieldConfig.batched("video"),
-            video_num_patches=MultiModalFieldConfig.batched("video"),
+            video_num_crops=MultiModalFieldConfig.batched("video", keep_on_cpu=True),
+            video_num_pooled_patches=MultiModalFieldConfig.batched(
+                "video", keep_on_cpu=True
+            ),
+            video_num_patches=MultiModalFieldConfig.batched("video", keep_on_cpu=True),
             video_tokens=MultiModalFieldConfig.flat_from_sizes(
                 "video", num_video_tokens
             ),
-            num_video_tokens=MultiModalFieldConfig.batched("video"),
+            num_video_tokens=MultiModalFieldConfig.batched("video", keep_on_cpu=True),
         )
 
     def _get_prompt_updates(
@@ -2342,41 +2191,65 @@ class Molmo2MultiModalProcessor(BaseMultiModalProcessor[Molmo2ProcessingInfo]):
         hf_processor_mm_kwargs: Mapping[str, object],
         out_mm_kwargs: MultiModalKwargsItems,
     ) -> Sequence[PromptUpdate]:
-        processor = self.info.get_hf_processor(**hf_processor_mm_kwargs)
-        img_patch_id = processor.image_patch_id
-        img_col_id = processor.im_col_id
-        img_start_id = processor.im_start_id
-        img_end_id = processor.im_end_id
-        image_use_col_tokens = processor.processor.image_use_col_tokens
-        use_single_crop_col_tokens = processor.processor.use_single_crop_col_tokens
-        use_single_crop_start_token = processor.processor.use_single_crop_start_token
-        video_use_col_tokens = processor.processor.video_use_col_tokens
-        use_frame_special_tokens = processor.processor.use_frame_special_tokens
+        hf_config = self.info.get_hf_config()
+        img_patch_id = hf_config.image_patch_id
+        img_col_id = hf_config.image_col_id
+        img_start_id = hf_config.image_start_token_id
+        img_end_id = hf_config.image_end_token_id
+        low_res_im_start_id = hf_config.low_res_image_start_token_id
+        frame_start_id = hf_config.frame_start_token_id
+        frame_end_id = hf_config.frame_end_token_id
+        im_low_res_id = hf_config.image_low_res_id
 
-        def get_image_replacement_molmo2(item_idx: int) -> list[int]:
+        emb_tok_ids = [
+            img_patch_id,
+            img_col_id,
+            img_start_id,
+            low_res_im_start_id,
+            frame_start_id,
+            img_end_id,
+            frame_end_id,
+            im_low_res_id,
+        ]
+
+        processor = self.info.get_hf_processor(**hf_processor_mm_kwargs)
+        image_use_col_tokens = processor.image_use_col_tokens
+        use_single_crop_col_tokens = processor.use_single_crop_col_tokens
+        use_single_crop_start_token = processor.use_single_crop_start_token
+        video_use_col_tokens = processor.video_use_col_tokens
+        use_frame_special_tokens = processor.use_frame_special_tokens
+
+        tokenizer = processor.tokenizer
+        vocab = tokenizer.get_vocab()
+
+        image_processor = processor.image_processor
+        video_processor = processor.video_processor
+
+        def get_image_replacement_molmo2(item_idx: int):
             images = mm_items.get_items("image", ImageProcessorItems)
             image = images.get(item_idx)
-            image = exif_tranpose(image)
+            image = exif_transpose(image)
 
-            resize_nrows, resize_cols = processor.get_base_grid_size(is_video=False)
+            resize_ncols, resize_nrows = self.info.get_base_grid_size(image_processor)
             if use_single_crop_col_tokens is not None:
                 use_col_tokens = use_single_crop_col_tokens
             else:
                 use_col_tokens = image_use_col_tokens
             if use_single_crop_start_token:
-                start_id = processor.low_res_im_start_id
+                start_id = low_res_im_start_id
             else:
                 start_id = img_start_id
-            extra_row = [img_patch_id] * resize_cols + [img_col_id] * int(
+            extra_row = [img_patch_id] * resize_ncols + [img_col_id] * int(
                 use_col_tokens
             )
             extra_joint = [start_id] + extra_row * resize_nrows + [img_end_id]
 
             image_size = get_image_size(image)
 
-            nrows, ncols = processor.get_patches_grid_size(
+            ncols, nrows = self.info.get_patches_grid_size(
                 image_height=image_size.height,
                 image_width=image_size.width,
+                image_processor=image_processor,
             )
 
             joint_row = [img_patch_id] * ncols + [img_col_id] * int(
@@ -2385,21 +2258,19 @@ class Molmo2MultiModalProcessor(BaseMultiModalProcessor[Molmo2ProcessingInfo]):
             joint = [img_start_id] + joint_row * nrows + [img_end_id]
             img_token_ids = extra_joint + joint
 
-            return PromptUpdateDetails.select_token_ids(
-                img_token_ids,
-                processor.image_token_ids,
-            )
+            return PromptUpdateDetails.select_token_ids(img_token_ids, emb_tok_ids)
 
-        def get_video_replacement_molmo2(item_idx: int) -> list[int]:
+        def get_video_replacement_molmo2(item_idx: int):
             video, metadata = mm_items["video"][item_idx]
             do_sample_frames = hf_processor_mm_kwargs.get("do_sample_frames")
+            assert do_sample_frames is None or isinstance(do_sample_frames, bool)
 
             timestamps = self.info._get_video_second_idx(metadata, do_sample_frames)
-            nrows, ncols = processor.get_base_grid_size(is_video=True)
+            ncols, nrows = self.info.get_base_grid_size(video_processor)
 
             if use_frame_special_tokens:
-                start_id = processor.frame_start_id
-                end_id = processor.frame_end_id
+                start_id = frame_start_id
+                end_id = frame_end_id
             else:
                 start_id = img_start_id
                 end_id = img_end_id
@@ -2412,7 +2283,7 @@ class Molmo2MultiModalProcessor(BaseMultiModalProcessor[Molmo2ProcessingInfo]):
                     prev_space + f"{frame_time:.1f} "
                 )  # explicit whitespace before/after image tokens
 
-                img_token_ids += processor.processor.tokenizer.encode(
+                img_token_ids += tokenizer.encode(
                     frame_prefix,
                     add_special_tokens=False,
                 )
@@ -2423,10 +2294,7 @@ class Molmo2MultiModalProcessor(BaseMultiModalProcessor[Molmo2ProcessingInfo]):
                 joint = [start_id] + nrows * joint_row + [end_id]
                 img_token_ids += joint
 
-            return PromptUpdateDetails.select_token_ids(
-                img_token_ids,
-                processor.image_token_ids,
-            )
+            return PromptUpdateDetails.select_token_ids(img_token_ids, emb_tok_ids)
 
         return [
             PromptReplacement(
@@ -2436,7 +2304,7 @@ class Molmo2MultiModalProcessor(BaseMultiModalProcessor[Molmo2ProcessingInfo]):
             )
             for modality, target, replacement_fn in zip(
                 ["image", "video"],
-                [processor.image_placeholder_id, processor.video_placeholder_id],
+                [vocab[IMAGE_PROMPT], vocab[VIDEO_PROMPT]],
                 [get_image_replacement_molmo2, get_video_replacement_molmo2],
             )
         ]
@@ -2564,10 +2432,17 @@ class Molmo2ForConditionalGeneration(
         image_tokens = kwargs.pop("image_tokens", None)
         num_image_tokens = kwargs.pop("num_image_tokens", None)
 
+        assert isinstance(token_pooling, torch.Tensor)
+        assert isinstance(num_pooled_patches, torch.Tensor)
+        assert isinstance(num_patches, torch.Tensor)
+        assert isinstance(image_tokens, torch.Tensor)
+        assert isinstance(num_image_tokens, torch.Tensor)
+
         accum_patches = [0] + num_patches.cumsum(dim=0)[:-1].tolist()
         patch_offset = 0
         new_token_pooling = token_pooling.clone()
-        for i, n in enumerate(num_pooled_patches):
+        for i, n_tensor in enumerate(num_pooled_patches):
+            n = int(n_tensor)
             cur_slice = token_pooling[patch_offset : patch_offset + n]
             index_offset = int(accum_patches[i])
             new_token_pooling[patch_offset : patch_offset + n] = torch.where(
@@ -2599,10 +2474,17 @@ class Molmo2ForConditionalGeneration(
         video_tokens = kwargs.pop("video_tokens", None)
         num_video_tokens = kwargs.pop("num_video_tokens", None)
 
+        assert isinstance(token_pooling, torch.Tensor)
+        assert isinstance(num_pooled_patches, torch.Tensor)
+        assert isinstance(num_patches, torch.Tensor)
+        assert isinstance(video_tokens, torch.Tensor)
+        assert isinstance(num_video_tokens, torch.Tensor)
+
         accum_patches = [0] + num_patches.cumsum(dim=0)[:-1].tolist()
         patch_offset = 0
         new_token_pooling = token_pooling.clone()
-        for i, n in enumerate(num_pooled_patches):
+        for i, n_tensor in enumerate(num_pooled_patches):
+            n = int(n_tensor)
             cur_slice = token_pooling[patch_offset : patch_offset + n]
             index_offset = int(accum_patches[i])
             new_token_pooling[patch_offset : patch_offset + n] = torch.where(
@@ -2620,8 +2502,10 @@ class Molmo2ForConditionalGeneration(
             num_video_tokens=num_video_tokens,
         )
 
-    def _parse_and_validate_multimodal_inputs(self, **kwargs: object) -> dict:
-        modalities = {}
+    def _parse_and_validate_multimodal_inputs(
+        self, **kwargs: object
+    ) -> Molmo2MultiModalInputs:
+        modalities: Molmo2MultiModalInputs = {}
 
         for input_key in kwargs:
             if input_key in ("pixel_values",) and "images" not in modalities:
@@ -2700,10 +2584,12 @@ class Molmo2ForConditionalGeneration(
         for modality in modalities:
             if modality == "images":
                 image_input = modalities["images"]
+                assert image_input is not None
                 image_embeddings = self._process_image_input(image_input)
                 multimodal_embeddings += image_embeddings
             if modality == "videos":
                 video_input = modalities["videos"]
+                assert video_input is not None
                 video_embeddings = self._process_video_input(video_input)
                 multimodal_embeddings += video_embeddings
 
@@ -2715,13 +2601,11 @@ class Molmo2ForConditionalGeneration(
         multimodal_embeddings: MultiModalEmbeddings | None = None,
         *,
         is_multimodal: torch.Tensor | None = None,
-        handle_oov_mm_token: bool = False,
     ) -> torch.Tensor:
         inputs_embeds = self._embed_text_input_ids(
             input_ids,
             self.get_language_model().embed_input_ids,
             is_multimodal=is_multimodal,
-            handle_oov_mm_token=handle_oov_mm_token,
         )
 
         if multimodal_embeddings is None or len(multimodal_embeddings) == 0:
@@ -2772,9 +2656,7 @@ class Molmo2ForConditionalGeneration(
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 
     def get_mm_mapping(self) -> MultiModelKeys:
-        """
-        Get the module prefix in multimodal models
-        """
+        """Get the module prefix in multimodal models."""
         return MultiModelKeys.from_string_field(
             language_model="model",
             connector="vision_backbone.image_projector",

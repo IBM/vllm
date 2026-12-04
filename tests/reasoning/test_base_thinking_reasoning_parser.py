@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import pytest
-from transformers import AutoTokenizer
+from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
 from tests.reasoning.utils import run_reasoning_extraction
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
@@ -39,8 +39,10 @@ REASONING_MODEL_NAME = "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B"
 
 
 @pytest.fixture(scope="module")
-def test_tokenizer():
-    tokenizer = AutoTokenizer.from_pretrained(REASONING_MODEL_NAME)
+def test_tokenizer() -> PreTrainedTokenizerBase:
+    tokenizer: PreTrainedTokenizerBase = AutoTokenizer.from_pretrained(
+        REASONING_MODEL_NAME
+    )
     # Add custom test tokens
     test_tokens = ["<test:think>", "</test:think>", "<alt:start>", "<alt:end>"]
     existing_tokens = set(tokenizer.get_vocab().keys())
@@ -51,8 +53,7 @@ def test_tokenizer():
 
 
 class TestBaseThinkingReasoningParserInit:
-    """
-    Test initialization and basic properties of
+    """Test initialization and basic properties of
     BaseThinkingReasoningParser.
     """
 
@@ -167,6 +168,23 @@ class TestBaseThinkingReasoningParserMethods:
             is False
         )
 
+    def test_count_reasoning_tokens(self, test_tokenizer):
+        """Count tokens between start/end markers."""
+        parser = TestThinkingReasoningParser(test_tokenizer)
+        start = parser.start_token_id
+        end = parser.end_token_id
+        token_ids = [0, start, 11, 12, end, 99]
+        assert parser.count_reasoning_tokens(token_ids) == 2
+
+    def test_count_reasoning_tokens_nested(self, test_tokenizer):
+        """Ensure nested thinking spans count all inner tokens safely."""
+        parser = TestThinkingReasoningParser(test_tokenizer)
+        s = parser.start_token_id
+        e = parser.end_token_id
+        token_ids = [s, 1, s, 2, e, 3, e]
+        # Tokens 1,2,3 are inside reasoning (depth>0) => 3 tokens
+        assert parser.count_reasoning_tokens(token_ids) == 3
+
     def test_extract_content_ids(self, test_tokenizer):
         """Test the extract_content_ids method."""
         parser = TestThinkingReasoningParser(test_tokenizer)
@@ -257,8 +275,7 @@ class TestBaseThinkingReasoningParserStreaming:
 
     @pytest.mark.parametrize("streaming", [True, False])
     def test_simple_reasoning_extraction(self, test_tokenizer, streaming):
-        """
-        Test basic reasoning extraction in both
+        """Test basic reasoning extraction in both
         streaming and non-streaming modes.
         """
         parser = TestThinkingReasoningParser(test_tokenizer)
@@ -352,14 +369,12 @@ class TestBaseThinkingReasoningParserStreaming:
 
 
 class TestBaseThinkingReasoningParserMultipleImplementations:
-    """
-    Test that multiple implementations of
+    """Test that multiple implementations of
     BaseThinkingReasoningParser work correctly.
     """
 
     def test_different_token_implementations(self, test_tokenizer):
-        """
-        Test that different implementations
+        """Test that different implementations
         with different tokens work independently.
         """
         parser1 = TestThinkingReasoningParser(test_tokenizer)

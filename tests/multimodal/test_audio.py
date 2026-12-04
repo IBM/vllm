@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # test_audio.py
+import math
 from unittest.mock import patch
 
 import numpy as np
@@ -13,9 +14,12 @@ from vllm.multimodal.audio import (
     AudioResampler,
     AudioSpec,
     ChannelReduction,
+    _get_torchaudio_resampler,
     normalize_audio,
-    resample_audio_librosa,
+    resample_audio_pyav,
     resample_audio_scipy,
+    resample_audio_torchaudio,
+    split_audio,
 )
 
 
@@ -24,14 +28,14 @@ def dummy_audio():
     return np.array([0.0, 0.1, 0.2, 0.3, 0.4], dtype=float)
 
 
-def test_resample_audio_librosa(dummy_audio):
-    with patch("vllm.multimodal.audio.librosa.resample") as mock_resample:
-        mock_resample.return_value = dummy_audio * 2
-        out = resample_audio_librosa(dummy_audio, orig_sr=44100, target_sr=22050)
-        mock_resample.assert_called_once_with(
-            dummy_audio, orig_sr=44100, target_sr=22050
-        )
-        assert np.all(out == dummy_audio * 2)
+def test_resample_audio_pyav(dummy_audio):
+    out_down = resample_audio_pyav(dummy_audio, orig_sr=4, target_sr=2)
+    out_up = resample_audio_pyav(dummy_audio, orig_sr=2, target_sr=4)
+    out_same = resample_audio_pyav(dummy_audio, orig_sr=4, target_sr=4)
+
+    assert len(out_down) == 3
+    assert len(out_up) == 10
+    assert np.all(out_same == dummy_audio)
 
 
 def test_resample_audio_scipy(dummy_audio):
@@ -44,7 +48,6 @@ def test_resample_audio_scipy(dummy_audio):
     assert np.all(out_same == dummy_audio)
 
 
-@pytest.mark.xfail(reason="resample_audio_scipy is buggy for non-integer ratios")
 def test_resample_audio_scipy_non_integer_ratio(dummy_audio):
     out = resample_audio_scipy(dummy_audio, orig_sr=5, target_sr=3)
 
@@ -55,9 +58,69 @@ def test_resample_audio_scipy_non_integer_ratio(dummy_audio):
     assert np.isfinite(out).all()
 
 
-def test_audio_resampler_librosa_calls_resample(dummy_audio):
-    resampler = AudioResampler(target_sr=22050, method="librosa")
-    with patch("vllm.multimodal.audio.resample_audio_librosa") as mock_resample:
+def test_resample_audio_scipy_non_divisible_sample_rates():
+    audio = np.arange(441, dtype=float)
+    out = resample_audio_scipy(audio, orig_sr=44100, target_sr=16000)
+
+    expected_len = math.ceil(len(audio) * 16000 / 44100)
+    assert len(out) == expected_len
+
+    assert isinstance(out, np.ndarray)
+    assert np.isfinite(out).all()
+
+
+def test_resample_audio_scipy_resamples_last_axis_for_multichannel():
+    audio = np.arange(2 * 441, dtype=float).reshape(2, 441)
+    out = resample_audio_scipy(audio, orig_sr=44100, target_sr=16000)
+
+    expected_len = math.ceil(audio.shape[-1] * 16000 / 44100)
+    assert out.shape == (2, expected_len)
+    assert np.isfinite(out).all()
+
+
+def test_resample_audio_torchaudio(dummy_audio):
+    out_down = resample_audio_torchaudio(dummy_audio, orig_sr=4, target_sr=2)
+    out_up = resample_audio_torchaudio(dummy_audio, orig_sr=2, target_sr=4)
+    out_same = resample_audio_torchaudio(dummy_audio, orig_sr=4, target_sr=4)
+
+    assert len(out_down) == 3
+    assert len(out_up) == 10
+    assert np.all(out_same == dummy_audio)
+
+
+def test_resample_audio_torchaudio_non_divisible_sample_rates():
+    audio = np.arange(441, dtype=float)
+    out = resample_audio_torchaudio(audio, orig_sr=44100, target_sr=16000)
+
+    expected_len = math.ceil(len(audio) * 16000 / 44100)
+    assert len(out) == expected_len
+
+    assert isinstance(out, np.ndarray)
+    assert np.isfinite(out).all()
+
+
+def test_resample_audio_torchaudio_resamples_last_axis_for_multichannel():
+    audio = np.arange(2 * 441, dtype=float).reshape(2, 441)
+    out = resample_audio_torchaudio(audio, orig_sr=44100, target_sr=16000)
+
+    expected_len = math.ceil(audio.shape[-1] * 16000 / 44100)
+    assert out.shape == (2, expected_len)
+    assert np.isfinite(out).all()
+
+
+def test_resample_audio_torchaudio_short_input_needs_no_padding():
+    # Unlike the PyAV resampler, torchaudio produces output for inputs
+    # shorter than libswresample's minimum frame size.
+    audio = np.arange(8, dtype=float)
+    out = resample_audio_torchaudio(audio, orig_sr=44100, target_sr=16000)
+
+    assert len(out) == math.ceil(len(audio) * 16000 / 44100)
+    assert np.isfinite(out).all()
+
+
+def test_audio_resampler_pyav_calls_resample(dummy_audio):
+    resampler = AudioResampler(target_sr=22050, method="pyav")
+    with patch("vllm.multimodal.audio.resample_audio_pyav") as mock_resample:
         mock_resample.return_value = dummy_audio
         out = resampler.resample(dummy_audio, orig_sr=44100)
         mock_resample.assert_called_once_with(
@@ -77,10 +140,46 @@ def test_audio_resampler_scipy_calls_resample(dummy_audio):
         assert np.all(out == dummy_audio)
 
 
+def test_audio_resampler_torchaudio(dummy_audio):
+    resampler = AudioResampler(target_sr=22050, method="torchaudio")
+    out_down = resampler.resample(dummy_audio, orig_sr=44100)
+
+    expected_len = math.ceil(len(dummy_audio) * 22050 / 44100)
+    assert len(out_down) == expected_len
+    assert np.isfinite(out_down).all()
+
+
+def test_resample_audio_torchaudio_caches_kernel():
+    # The sinc kernel is rebuilt per (orig_sr, target_sr) pair; repeated
+    # requests at the same pair must reuse the cached one.
+    _get_torchaudio_resampler.cache_clear()
+    audio = np.arange(441, dtype=float)
+
+    resample_audio_torchaudio(audio, orig_sr=44100, target_sr=16000)
+    resample_audio_torchaudio(audio, orig_sr=44100, target_sr=16000)
+    resample_audio_torchaudio(audio, orig_sr=48000, target_sr=16000)
+
+    info = _get_torchaudio_resampler.cache_info()
+    assert info.misses == 2
+    assert info.hits == 1
+
+
+def test_audio_resampler_default_is_torchaudio():
+    # Deliberate behavior change: torchaudio is the default resampling backend
+    # for both AudioResampler and the data parser that wraps it.
+    assert AudioResampler(target_sr=16000).method == "torchaudio"
+
+    from vllm.multimodal.parse import MultiModalDataParser
+
+    parser = MultiModalDataParser(target_sr=16000)
+    assert parser.audio_resampler.method == "torchaudio"
+
+
 def test_audio_resampler_invalid_method(dummy_audio):
-    resampler = AudioResampler(target_sr=22050, method="invalid")
-    with pytest.raises(ValueError):
-        resampler.resample(dummy_audio, orig_sr=44100)
+    # Validated eagerly so a bad method fails at construction, not on the
+    # first audio request.
+    with pytest.raises(ValueError, match="Invalid resampling method"):
+        AudioResampler(target_sr=22050, method="invalid")
 
 
 def test_audio_resampler_no_target_sr(dummy_audio):
@@ -117,17 +216,19 @@ class TestNormalizeAudio:
         assert result.ndim == 1
         torch.testing.assert_close(result, torch.tensor([0.0, 1.0]))
 
-    def test_mono_passthrough_for_1d_numpy(self):
-        """1D numpy array should pass through unchanged with mono spec."""
-        mono = np.array([1.0, 2.0, 3.0], dtype=np.float32)
-        result = normalize_audio(mono, MONO_AUDIO_SPEC)
+    @pytest.mark.parametrize("shape", [(3,), (1, 3), (3, 1), (1, 1)])
+    def test_mono_passthrough_for_numpy(self, shape):
+        """Mono output is 1D, including audio with an explicit channel axis."""
+        mono = np.arange(max(shape), dtype=np.float32)
+        result = normalize_audio(mono.reshape(shape), MONO_AUDIO_SPEC)
         assert result.ndim == 1
         np.testing.assert_array_equal(result, mono)
 
-    def test_mono_passthrough_for_1d_torch(self):
-        """1D torch tensor should pass through unchanged with mono spec."""
-        mono = torch.tensor([1.0, 2.0, 3.0])
-        result = normalize_audio(mono, MONO_AUDIO_SPEC)
+    @pytest.mark.parametrize("shape", [(3,), (1, 3), (3, 1), (1, 1)])
+    def test_mono_passthrough_for_torch(self, shape):
+        """Mono output is 1D, including audio with an explicit channel axis."""
+        mono = torch.arange(max(shape), dtype=torch.float32)
+        result = normalize_audio(mono.reshape(shape), MONO_AUDIO_SPEC)
         assert result.ndim == 1
         torch.testing.assert_close(result, mono)
 
@@ -279,6 +380,7 @@ class TestMultiModalDataParserChannelNormalization:
         result = parser._parse_audio_data((stereo_audio, 16000))
 
         # Check that result is mono (1D)
+        assert result is not None
         audio_item = result.get(0)
         assert audio_item.ndim == 1, f"Expected 1D mono audio, got {audio_item.ndim}D"
         assert audio_item.shape == (3,), f"Expected shape (3,), got {audio_item.shape}"
@@ -305,12 +407,14 @@ class TestMultiModalDataParserChannelNormalization:
         result = parser._parse_audio_data((stereo_audio, 16000))
 
         # Check that result preserves original shape (after resampling)
+        assert result is not None
         audio_item = result.get(0)
         # When target_channels=None, stereo audio should be preserved
         assert audio_item.ndim == 2, f"Expected 2D stereo audio, got {audio_item.ndim}D"
 
-    def test_parser_mono_passthrough_when_target_channels_1(self):
-        """Parser should pass through mono audio unchanged when target_channels=1."""
+    @pytest.mark.parametrize("shape", [(16000,), (1, 16000), (16000, 1)])
+    def test_parser_mono_passthrough_when_target_channels_1(self, shape):
+        """Mono layouts must preserve samples and report the waveform length."""
         from vllm.multimodal.parse import MultiModalDataParser
 
         # Create parser with mono normalization enabled
@@ -319,16 +423,20 @@ class TestMultiModalDataParserChannelNormalization:
             target_channels=1,
         )
 
-        # Create mono audio (already 1D)
-        mono_audio = np.random.randn(16000).astype(np.float32)
+        mono_audio = np.linspace(-1.0, 1.0, 16000, dtype=np.float32)
 
         # Parse audio data
-        result = parser._parse_audio_data((mono_audio, 16000))
+        result = parser.parse_mm_data({"audio": (mono_audio.reshape(shape), 16000)})[
+            "audio"
+        ]
 
         # Check that result is still mono (1D)
+        assert result is not None
         audio_item = result.get(0)
         assert audio_item.ndim == 1
         assert audio_item.shape == (16000,)
+        assert len(audio_item) == 16000
+        np.testing.assert_array_equal(audio_item, mono_audio)
 
     def test_parser_with_target_channels_2(self):
         """Parser should reduce 6-channel to 2-channel when target_channels=2."""
@@ -347,6 +455,7 @@ class TestMultiModalDataParserChannelNormalization:
         result = parser._parse_audio_data((surround_audio, 16000))
 
         # Check that result is stereo (2 channels)
+        assert result is not None
         audio_item = result.get(0)
         assert audio_item.ndim == 2
         assert audio_item.shape[0] == 2  # 2 channels
@@ -384,6 +493,7 @@ class TestAudioPipelineE2E:
 
         # Process audio through the parser
         result = parser._parse_audio_data((stereo_torchaudio, 16000))
+        assert result is not None
         audio_output = result.get(0)
 
         # Verify output is mono 1D
@@ -413,6 +523,7 @@ class TestAudioPipelineE2E:
 
         # Process audio through the parser
         result = parser._parse_audio_data((stereo_soundfile, 16000))
+        assert result is not None
         audio_output = result.get(0)
 
         # Verify output is mono 1D
@@ -422,13 +533,13 @@ class TestAudioPipelineE2E:
         # Verify channel averaging: mean of [0.5, -0.5] = 0.0
         np.testing.assert_array_almost_equal(audio_output, np.zeros(16000), decimal=5)
 
-    def test_librosa_mono_passthrough_e2e(self):
-        """Full pipeline: librosa mono format → preserved as mono."""
+    def test_pyav_mono_passthrough_e2e(self):
+        """Full pipeline: pyav mono format → preserved as mono."""
         from vllm.multimodal.parse import MultiModalDataParser
 
-        # Simulate librosa output: already mono (time,) format
-        mono_librosa = np.random.randn(16000).astype(np.float32)
-        assert mono_librosa.shape == (16000,)
+        # Simulate pyav output: already mono (time,) format
+        mono_pyav = np.random.randn(16000).astype(np.float32)
+        assert mono_pyav.shape == (16000,)
 
         # Create parser with mono normalization
         parser = MultiModalDataParser(
@@ -437,7 +548,8 @@ class TestAudioPipelineE2E:
         )
 
         # Process audio through the parser
-        result = parser._parse_audio_data((mono_librosa, 16000))
+        result = parser._parse_audio_data((mono_pyav, 16000))
+        assert result is not None
         audio_output = result.get(0)
 
         # Verify output is still mono 1D
@@ -445,7 +557,7 @@ class TestAudioPipelineE2E:
         assert audio_output.shape == (16000,)
 
         # Verify audio content is preserved
-        np.testing.assert_array_almost_equal(audio_output, mono_librosa)
+        np.testing.assert_array_almost_equal(audio_output, mono_pyav)
 
     def test_multichannel_5_1_surround_to_mono_e2e(self):
         """Full pipeline: 5.1 surround (6 channels) → mono output."""
@@ -473,6 +585,7 @@ class TestAudioPipelineE2E:
 
         # Process audio through the parser
         result = parser._parse_audio_data((surround_audio, 16000))
+        assert result is not None
         audio_output = result.get(0)
 
         # Verify output is mono 1D
@@ -504,6 +617,7 @@ class TestAudioPipelineE2E:
         # Process audio through the parser
         # Note: Parser expects numpy, so we convert first (simulating real usage)
         result = parser._parse_audio_data((stereo_torch.numpy(), 16000))
+        assert result is not None
         audio_output = result.get(0)
 
         # Verify output is mono 1D numpy array
@@ -531,6 +645,7 @@ class TestAudioPipelineE2E:
 
         # Process audio through the parser
         result = parser._parse_audio_data((stereo_audio, 16000))
+        assert result is not None
         audio_output = result.get(0)
 
         # Verify output preserves stereo (2D)
@@ -555,6 +670,7 @@ class TestAudioPipelineE2E:
 
         # Process audio through the parser
         result = parser._parse_audio_data((stereo_48k, 48000))
+        assert result is not None
         audio_output = result.get(0)
 
         # Verify output is mono 1D at target sample rate
@@ -578,9 +694,240 @@ class TestAudioPipelineE2E:
         )
 
         result = parser._parse_audio_data((short_stereo, 16000))
+        assert result is not None
         audio_output = result.get(0)
 
         # Should still produce mono output
         assert audio_output.ndim == 1
         assert audio_output.shape == (10,)
         np.testing.assert_array_almost_equal(audio_output, np.zeros(10))
+
+
+# ============================================================
+# Tests for Audio Chunking Utilities
+# ============================================================
+
+
+class TestAudioChunking:
+    """Tests for split_audio and find_split_point utilities in vllm.multimodal.audio."""
+
+    def test_split_audio_short_clip(self):
+        """Audio shorter than max_clip_duration_s should not be split."""
+        # 10 seconds of audio at 16kHz
+        audio = np.linspace(-1.0, 1.0, 160000, dtype=np.float32)
+
+        chunks = split_audio(
+            audio_data=audio,
+            sample_rate=16000,
+            max_clip_duration_s=30.0,
+            overlap_duration_s=1.0,
+            min_energy_window_size=1600,
+        )
+
+        assert len(chunks) == 1
+        np.testing.assert_array_equal(chunks[0], audio)
+
+    def test_split_audio_exact_length(self):
+        """Audio exactly at max_clip_duration_s should not be split."""
+        # Exactly 30 seconds at 16kHz
+        audio = np.linspace(-1.0, 1.0, 480000, dtype=np.float32)
+
+        chunks = split_audio(
+            audio_data=audio,
+            sample_rate=16000,
+            max_clip_duration_s=30.0,
+            overlap_duration_s=1.0,
+            min_energy_window_size=1600,
+        )
+
+        assert len(chunks) == 1
+        np.testing.assert_array_equal(chunks[0], audio)
+
+    def test_split_audio_long_clip(self):
+        """Long audio should be split into multiple chunks."""
+        # 65 seconds of audio at 16kHz
+        audio = np.linspace(-1.0, 1.0, 1040000, dtype=np.float32)
+
+        chunks = split_audio(
+            audio_data=audio,
+            sample_rate=16000,
+            max_clip_duration_s=30.0,
+            overlap_duration_s=1.0,
+            min_energy_window_size=1600,
+        )
+
+        assert len(chunks) > 1
+        # First sample preserved
+        assert chunks[0][0] == audio[0]
+        # Last sample preserved
+        assert chunks[-1][-1] == audio[-1]
+
+    def test_split_audio_chunks_have_correct_length(self):
+        """Each chunk (except last) should be approximately max_clip_duration_s."""
+        # 65 seconds of audio at 16kHz
+        audio = np.linspace(-1.0, 1.0, 1040000, dtype=np.float32)
+
+        chunks = split_audio(
+            audio_data=audio,
+            sample_rate=16000,
+            max_clip_duration_s=30.0,
+            overlap_duration_s=1.0,
+            min_energy_window_size=1600,
+        )
+
+        max_samples = int(30.0 * 16000)
+        overlap_samples = int(1.0 * 16000)
+
+        for chunk in chunks[:-1]:
+            assert chunk.shape[0] >= max_samples - overlap_samples
+            assert chunk.shape[0] <= max_samples
+
+    def test_find_split_point_finds_quiet_region(self):
+        """find_split_point should identify low-energy regions."""
+        from vllm.multimodal.audio import find_split_point
+
+        # Create audio with a quiet section in the middle
+        segment = np.ones(32000, dtype=np.float32)
+        # Insert quiet region at sample 16000-17600 (100ms)
+        segment[16000:17600] = 0.01
+
+        split_idx = find_split_point(
+            wav=segment,
+            start_idx=0,
+            end_idx=32000,
+            min_energy_window=1600,
+        )
+
+        # Split should be in or near the quiet region
+        assert 16000 <= split_idx <= 17600
+
+    def test_find_split_point_handles_uniform_audio(self):
+        """find_split_point should handle uniform energy audio gracefully."""
+        from vllm.multimodal.audio import find_split_point
+
+        segment = np.ones(32000, dtype=np.float32) * 0.5
+
+        split_idx = find_split_point(
+            wav=segment,
+            start_idx=0,
+            end_idx=32000,
+            min_energy_window=1600,
+        )
+
+        assert 0 <= split_idx <= 32000
+
+    def test_find_split_point_silence(self):
+        """find_split_point should prefer the quietest scanned window."""
+        from vllm.multimodal.audio import find_split_point
+
+        # Deterministic signal: constant energy everywhere except silence.
+        segment = np.ones(32000, dtype=np.float32)
+        # Complete silence at 20000-21600.
+        segment[20000:21600] = 0.0
+
+        split_idx = find_split_point(
+            wav=segment,
+            start_idx=16000,
+            end_idx=28000,
+            min_energy_window=1600,
+        )
+
+        # Current implementation evaluates non-overlapping 1600-sample windows
+        # from start_idx, so the quietest scanned window starts at 19200.
+        assert split_idx == 19200
+
+    def test_split_audio_rejects_multi_channel(self):
+        """Chunking is mono-only; stereo must fail loudly rather than silently.
+
+        find_split_point searches axis 0, so (channels, time) input would skip
+        the energy search entirely and split at fixed boundaries instead.
+        """
+        stereo = np.ones((2, 16000 * 65), dtype=np.float32)
+
+        with pytest.raises(ValueError, match="expects mono audio"):
+            split_audio(
+                audio_data=stereo,
+                sample_rate=16000,
+                max_clip_duration_s=30.0,
+                overlap_duration_s=1.0,
+                min_energy_window_size=1600,
+            )
+
+    def test_split_audio_preserves_boundaries(self):
+        """Verify first and last samples are preserved when chunking."""
+        audio = np.arange(1120000, dtype=np.float32)  # 70s at 16kHz
+
+        chunks = split_audio(
+            audio_data=audio,
+            sample_rate=16000,
+            max_clip_duration_s=30.0,
+            overlap_duration_s=1.0,
+            min_energy_window_size=1600,
+        )
+
+        assert chunks[0][0] == audio[0]
+        assert chunks[-1][-1] == audio[-1]
+
+    def test_find_split_point_nan_input(self):
+        """find_split_point must not return 0 for all-NaN input."""
+        from vllm.multimodal.audio import find_split_point
+
+        nan_audio = np.full(32000, float("nan"), dtype=np.float32)
+        start_idx = 16000
+        end_idx = 32000
+
+        split_idx = find_split_point(
+            wav=nan_audio,
+            start_idx=start_idx,
+            end_idx=end_idx,
+            min_energy_window=1600,
+        )
+
+        # Must return start_idx (the safe fallback), not 0
+        assert split_idx == start_idx
+
+    def test_split_audio_nan_input_terminates(self):
+        """split_audio must terminate on all-NaN audio (no infinite loop)."""
+        # 31 seconds of NaN at 16kHz — longer than max_clip_duration_s
+        nan_audio = np.full(16000 * 31, float("nan"), dtype=np.float32)
+
+        chunks = split_audio(
+            audio_data=nan_audio,
+            sample_rate=16000,
+            max_clip_duration_s=30.0,
+            overlap_duration_s=1.0,
+            min_energy_window_size=1600,
+        )
+
+        # Must produce at least 2 chunks and cover all samples
+        assert len(chunks) >= 2
+        total_samples = sum(c.shape[-1] for c in chunks)
+        assert total_samples == nan_audio.shape[-1]
+
+    def test_split_audio_with_different_sample_rates(self):
+        """Test chunking works with different sample rates."""
+        # 40 seconds at 8kHz
+        audio_8k = np.linspace(-1.0, 1.0, 320000, dtype=np.float32)
+
+        chunks = split_audio(
+            audio_data=audio_8k,
+            sample_rate=8000,
+            max_clip_duration_s=30.0,
+            overlap_duration_s=1.0,
+            min_energy_window_size=800,
+        )
+
+        assert len(chunks) >= 2
+
+        # 40 seconds at 48kHz
+        audio_48k = np.linspace(-1.0, 1.0, 1920000, dtype=np.float32)
+
+        chunks_48k = split_audio(
+            audio_data=audio_48k,
+            sample_rate=48000,
+            max_clip_duration_s=30.0,
+            overlap_duration_s=1.0,
+            min_energy_window_size=4800,
+        )
+
+        assert len(chunks_48k) >= 2

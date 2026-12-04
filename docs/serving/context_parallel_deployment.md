@@ -9,7 +9,7 @@ Context parallel mainly solves the problem of serving long context requests. As 
 
 During prefill, for a long request with `T` new tokens, we need to compute query/key/value tensors for these new tokens. Say we have `N` GPUs, we can split the request into `N` chunks, and each GPU computes one chunk of the query/key/value tensors.
 
-Depending on the use case, there're two possible strategies:
+Depending on the use case, there are two possible strategies:
 
 1. Partial query, full key/value: If the request token length is moderately long (we can afford holding the full key/value tensors), and the goal is to accelerate the prefill (and amortize the computation time of the prefill across query tokens), then we can gather the key/value tensors from all GPUs and let each GPU compute the attention output corresponding to the query tokens of its chunk.
 2. Partial query, partial key/value: If the request token length is too long, we cannot afford holding the full key/value tensors anymore, then we can only compute one chunk of query/key/value tensors for each GPU, and use techniques like [ring-attention](http://arxiv.org/abs/2310.01889) to send/recv key/value tensors chunk by chunk.
@@ -19,6 +19,15 @@ Both approaches are under active development.
 ## Decode Context Parallel
 
 Due to the auto-regressive nature of decoding, every decoding step needs to compute a small amount of query tokens w.r.t. a large number of key/value tokens stored in the paged KV cache. The core of decode context parallel is how to shard the KV cache across GPUs.
+
+`engine_client.vllm_config.cache_config.effective_attention_block_size` reports the
+initialized full-attention block size in tokens, including DCP: a physical block of
+16 tokens with DCP=4 represents 64 tokens. The same value is available through
+gRPC `Control.GetServerInfo.effective_attention_block_size`. Physical block-size
+fields retain their existing meaning. The new value is unavailable (`None` in
+Python, absent in gRPC) if there is no common full-attention size, the scheduler
+does not expose it, or an older engine omits it. gRPC also omits the value when
+engine replicas disagree. Partial cache events carry their own actual size.
 
 For a model with `H` kv-heads, a request with `T` tokens in the context needs to store `H * T` key/value tensors in the KV cache.
 

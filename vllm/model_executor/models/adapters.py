@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import itertools
 from collections.abc import Iterable
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, TypeVar, cast
+from typing import TYPE_CHECKING, Any, TypeVar
 
 import torch
 import torch.nn as nn
@@ -24,9 +25,27 @@ if TYPE_CHECKING:
     from vllm.config import ModelConfig, VllmConfig
     from vllm.model_executor.layers.pooler import Pooler
 
-_T = TypeVar("_T", bound=type[nn.Module])
+_T = TypeVar("_T", bound=nn.Module)
 
 logger = init_logger(__name__)
+
+# Load formats whose weight iterators yield tensors that are never reused
+_OWNED_TENSOR_LOAD_FORMATS = frozenset(
+    {
+        "auto",
+        "hf",
+        "safetensors",
+        "mistral",
+        "pt",
+        "npcache",
+        "instanttensor",
+        "tensorizer",
+        "sharded_state",
+        "modelexpress",
+        "runai_streamer",
+        "runai_streamer_sharded",
+    }
+)
 
 _GENERATE_SUFFIXES = [
     "ForCausalLM",
@@ -38,13 +57,12 @@ _GENERATE_SUFFIXES = [
 
 def _load_st_projector(model_config: "ModelConfig") -> nn.Module | None:
     """Load Sentence-Transformers Dense projection layers."""
-
     dense_modules = try_get_dense_modules(
         model_config.model, revision=model_config.revision
     )
 
     if dense_modules is None:
-        return
+        return None
 
     try:
         layers = []
@@ -125,14 +143,14 @@ def _get_pooling_model_name(orig_model_name: str, pooling_suffix: str) -> str:
     return model_name + pooling_suffix
 
 
-def _create_pooling_model_cls(orig_cls: _T) -> _T:
+def _create_pooling_model_cls(orig_cls: type[_T]) -> type[_T]:
     # Lazy import
     from vllm.model_executor.layers.logits_processor import LogitsProcessor
     from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 
     from .utils import AutoWeightsLoader, StageMissingLayer, no_init_weights
 
-    class ModelForPooling(orig_cls, VllmModelForPooling):
+    class ModelForPooling(orig_cls, VllmModelForPooling):  # type: ignore[valid-type,misc]
         is_pooling_model = True
 
         def __init__(
@@ -147,16 +165,19 @@ def _create_pooling_model_cls(orig_cls: _T) -> _T:
                 lambda mod: StageMissingLayer("output", mod),
                 targets=(LogitsProcessor, ParallelLMHead),
             ):
-                super().__init__(vllm_config=vllm_config, prefix=prefix, **kwargs)
+                super().__init__(  # type: ignore[safe-super]
+                    vllm_config=vllm_config, prefix=prefix, **kwargs
+                )
 
             # Used by SEQ_CLS_LOAD_METHODS
             self.vllm_config = vllm_config
 
             # If the model already defines a pooler instance, don't overwrite it
             pooler = getattr(self, "pooler", None)
-            if not pooler and supports_multimodal(self):
+            multimodal_model: object = self
+            if not pooler and supports_multimodal(multimodal_model):
                 # Try to get the pooler from the LM backbone
-                language_model = self.get_language_model()
+                language_model = multimodal_model.get_language_model()
                 if hasattr(language_model, "pooler"):
                     pooler = language_model.pooler
 
@@ -172,22 +193,42 @@ def _create_pooling_model_cls(orig_cls: _T) -> _T:
         ) -> "Pooler":
             raise NotImplementedError
 
-        def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
+        def _load_pooling_model_weights(
+            self, weights: Iterable[tuple[str, torch.Tensor]]
+        ):
             params_dict = dict(self.named_parameters())
+            # Use model-owned remapping only for the probe membership check
+            # (e.g. Gemma4 model.language_model.* -> language_model.model.*)
+            # so the "" / "model." scan can early-exit. Forwarded names stay
+            # unmapped to avoid double-applying the mapper in the parent loader.
+            hf_to_vllm_mapper = getattr(self, "hf_to_vllm_mapper", None)
 
             # We support loading from both `*ForCausalLM` and `*Model`
             candidate_prefixes = ["", "model."]
             target_prefix = ""
 
             seen_weights = list[tuple[str, torch.Tensor]]()
+            owned = (
+                self.vllm_config.load_config.load_format in _OWNED_TENSOR_LOAD_FORMATS
+            )
             for name, loaded_weight in weights:
-                seen_weights.append((name, loaded_weight))
+                # Clone because the iterator may reuse the tensor buffer
+                seen_weights.append(
+                    (name, loaded_weight if owned else loaded_weight.clone())
+                )
+
+                lookup_name = name
+                if hf_to_vllm_mapper is not None:
+                    mapped = hf_to_vllm_mapper._map_name(name)
+                    if mapped is None:
+                        continue
+                    lookup_name = mapped
 
                 try:
                     target_prefix = next(
                         prefix
                         for prefix in candidate_prefixes
-                        if prefix + name in params_dict
+                        if prefix + lookup_name in params_dict
                     )
                     break
                 except StopIteration:
@@ -208,24 +249,29 @@ def _create_pooling_model_cls(orig_cls: _T) -> _T:
                     self._get_name(),
                 )
 
+            # Lazy chain so buffer-reusing weight iterators are consumed
+            # one tensor at a time.
             mapped_weights = (
                 (target_prefix + name, weight)
-                for name, weight in (*seen_weights, *weights)
+                for name, weight in itertools.chain(seen_weights, weights)
             )
 
             def default_load_weights(weights):
                 loader = AutoWeightsLoader(self)
-                return loader.load_weights(weights)
+                mapper = getattr(self, "hf_to_vllm_mapper", None)
+                return loader.load_weights(weights, mapper=mapper)
 
             load_weights = getattr(super(), "load_weights", default_load_weights)
             return load_weights(mapped_weights)
 
-    return ModelForPooling  # type: ignore
+        def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
+            return self._load_pooling_model_weights(weights)
+
+    return ModelForPooling
 
 
-def as_embedding_model(cls: _T) -> _T:
-    """
-    Subclass an existing vLLM model to support embeddings.
+def as_embedding_model(cls: type[_T]) -> type[_T]:
+    """Subclass an existing vLLM model to support embeddings.
 
     By default, the embeddings of the whole prompt are extracted from the
     normalized hidden state corresponding to the last token.
@@ -233,6 +279,7 @@ def as_embedding_model(cls: _T) -> _T:
     Note:
         We assume that no extra layers are added to the original model;
         please implement your own model if this is not the case.
+
     """
     # Avoid modifying existing embedding models
     if is_pooling_model(cls):
@@ -241,7 +288,7 @@ def as_embedding_model(cls: _T) -> _T:
     # Lazy import
     from vllm.model_executor.layers.pooler import DispatchPooler
 
-    class ModelForEmbedding(_create_pooling_model_cls(cls)):
+    class ModelForEmbedding(_create_pooling_model_cls(cls)):  # type: ignore[misc]
         def _init_pooler(
             self,
             vllm_config: "VllmConfig",
@@ -254,12 +301,34 @@ def as_embedding_model(cls: _T) -> _T:
 
     ModelForEmbedding.__name__ = _get_pooling_model_name(cls.__name__, "ForEmbedding")
 
-    return ModelForEmbedding  # type: ignore
+    return ModelForEmbedding
 
 
-def as_seq_cls_model(cls: _T) -> _T:
+def _resolve_num_labels(hf_config: Any, text_config: Any) -> int:
+    """Resolve the label count for a sequence classification head.
+
+    ``PreTrainedConfig.num_labels`` is derived from ``id2label``, which always
+    carries a default of two entries. Composite configs (such as multimodal
+    checkpoints) declare their label space on the top-level config, so reading
+    ``num_labels`` from ``get_text_config()`` silently returns that default and
+    builds a score head of the wrong size.
+
+    Prefer the top-level config whenever it declares a label space of its own,
+    mirroring the ``classifier_from_token`` / ``method`` lookups in
+    ``as_seq_cls_model``.
     """
-    Subclass an existing vLLM model to support classify and score tasks.
+    if text_config is hf_config:
+        return hf_config.num_labels
+
+    from transformers import PreTrainedConfig
+
+    if hf_config.num_labels != PreTrainedConfig().num_labels:
+        return hf_config.num_labels
+    return text_config.num_labels
+
+
+def as_seq_cls_model(cls: type[_T]) -> type[_T]:
+    """Subclass an existing vLLM model to support classify and score tasks.
 
     By default, the class probabilities are extracted from the softmaxed
     hidden state corresponding to the last token.
@@ -268,6 +337,7 @@ def as_seq_cls_model(cls: _T) -> _T:
         We assume that the classification head is a single linear layer
         stored as the attribute `score` of the top-level model;
         please implement your own model if this is not the case.
+
     """
     # Avoid modifying existing classification models
     if is_pooling_model(cls):
@@ -281,22 +351,45 @@ def as_seq_cls_model(cls: _T) -> _T:
     from .utils import maybe_prefix
 
     class ModelForSequenceClassification(
-        _create_pooling_model_cls(cls), SupportsCrossEncoding
+        _create_pooling_model_cls(cls),  # type: ignore[misc]
+        SupportsCrossEncoding,
     ):
         def _init_pooler(
             self,
             vllm_config: "VllmConfig",
             prefix: str = "",
         ) -> "Pooler":
-            text_config = vllm_config.model_config.hf_config.get_text_config()
+            hf_config = vllm_config.model_config.hf_config
+            text_config = hf_config.get_text_config()
             model_config = vllm_config.model_config
-            quant_config = vllm_config.quant_config
+
+            # Check if score weights are derived online from LM head
+            # (same condition as load_weights branch)
+            tokens = getattr(
+                hf_config,
+                "classifier_from_token",
+                getattr(text_config, "classifier_from_token", None),
+            )
+            method = getattr(
+                hf_config,
+                "method",
+                getattr(text_config, "method", None),
+            )
+
+            # Online conversion: no score weights in checkpoint, don't
+            # quantize (small output_dim breaks FP8/Marlin tile alignment).
+            # Checkpoint-based: respect the model's quant_config.
+            quant_config = (
+                None
+                if (tokens is not None or method is not None)
+                else vllm_config.quant_config
+            )
 
             self.score = ReplicatedLinear(
                 model_config.get_hidden_size(),
-                text_config.num_labels,
+                _resolve_num_labels(hf_config, text_config),
                 bias=False,
-                params_dtype=vllm_config.model_config.head_dtype,
+                params_dtype=model_config.head_dtype,
                 quant_config=quant_config,
                 return_bias=False,
                 prefix=maybe_prefix(prefix, "score"),
@@ -340,7 +433,7 @@ def as_seq_cls_model(cls: _T) -> _T:
         cls.__name__, "ForSequenceClassification"
     )
 
-    return ModelForSequenceClassification  # type: ignore
+    return ModelForSequenceClassification
 
 
 class SequenceClassificationConfig(VerifyAndUpdateConfig):
@@ -374,14 +467,14 @@ class SequenceClassificationConfig(VerifyAndUpdateConfig):
         text_config.use_sep_token = use_sep_token
 
 
-def _get_language_model_for_seq_cls(model) -> nn.Module:
-    """
-    Get the language model component for sequence classification conversion.
+def _get_language_model_for_seq_cls(model: nn.Module) -> nn.Module:
+    """Get the language model component for sequence classification conversion.
     For VLMs, returns the inner language model. For standard LLMs, returns model itself.
     """
-    if supports_multimodal(model):
+    multimodal_model: object = model
+    if supports_multimodal(multimodal_model):
         try:
-            lm = model.get_language_model()
+            lm = multimodal_model.get_language_model()
             if lm is not model:
                 return lm
         except Exception:
@@ -397,7 +490,7 @@ def _get_language_model_for_seq_cls(model) -> nn.Module:
             ):
                 return candidate
 
-    for name, child in model.named_children():
+    for _, child in model.named_children():
         child_name = type(child).__name__
         if ("ForCausalLM" in child_name or "LMHead" in child_name) and hasattr(
             child, "model"
@@ -409,8 +502,7 @@ def _get_language_model_for_seq_cls(model) -> nn.Module:
 
 @contextmanager
 def _disable_seq_cls_loading_on_inner_model(language_model, is_vlm: bool):
-    """
-    Context manager to temporarily disable sequence classification loading
+    """Context manager to temporarily disable sequence classification loading
     on inner VLM models to prevent recursive seq_cls_model_loader calls.
     """
     if not is_vlm:
@@ -452,16 +544,14 @@ def load_weights_using_from_2_way_softmax(
     from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 
     model_config = model.vllm_config.model_config
-    quant_config = model.vllm_config.quant_config
     hf_config = model.config
     text_config = hf_config.get_text_config()
 
-    tokens = getattr(
+    tokens: list[str] = getattr(
         hf_config,
         "classifier_from_token",
         getattr(text_config, "classifier_from_token", []),
     )
-    tokens = cast(list[int], tokens)
     assert len(tokens) == 2
 
     language_model = _get_language_model_for_seq_cls(model)
@@ -469,9 +559,10 @@ def load_weights_using_from_2_way_softmax(
     using_vlm_head = is_vlm and hasattr(language_model, "score")
 
     language_model.lm_head = ParallelLMHead(
-        text_config.vocab_size, text_config.hidden_size, quant_config=quant_config
+        text_config.vocab_size,
+        text_config.hidden_size,
     )
-    if text_config.tie_word_embeddings:
+    if language_model.config.get_text_config().tie_word_embeddings:
         # embed_tokens is the assumed name for input embeddings. If the model does not
         # have this attribute, we fall back to get_input_embeddings(), which is used by
         # the Transformers modeling backend.
@@ -484,12 +575,7 @@ def load_weights_using_from_2_way_softmax(
         language_model.lm_head = language_model.lm_head.tie_weights(embed_tokens)
 
     with _disable_seq_cls_loading_on_inner_model(language_model, is_vlm):
-        # ModelForPooling is dynamically defined inside the _create_pooling_model_cls
-        # function, so we need use this hacky method to obtain it.
-        pooling_model_cls = next(
-            x for x in type(model).__mro__ if x.__name__ == "ModelForPooling"
-        )
-        loaded_weights = pooling_model_cls.load_weights(model, weights)
+        loaded_weights = model._load_pooling_model_weights(weights)
 
     from vllm.tokenizers import get_tokenizer
 
@@ -519,10 +605,11 @@ def load_weights_using_from_2_way_softmax(
     )
     loaded_weights.add(score_weight_name)
 
-    lm_head_name = "lm_head.weight"
+    lm_head_name: str | None = "lm_head.weight"
     if hf_to_vllm_mapper := getattr(model, "hf_to_vllm_mapper", None):
         lm_head_name = hf_to_vllm_mapper._map_name(lm_head_name)
-    loaded_weights.discard(lm_head_name)
+    if lm_head_name is not None:
+        loaded_weights.discard(lm_head_name)
     return loaded_weights
 
 
@@ -531,11 +618,9 @@ def load_weights_no_post_processing(model, weights: Iterable[tuple[str, torch.Te
     from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 
     model_config = model.vllm_config.model_config
-    quant_config = model.vllm_config.quant_config
     text_config = model.config.get_text_config()
 
-    tokens = getattr(text_config, "classifier_from_token", [])
-    tokens = cast(list[int], tokens)
+    tokens: list[str] = getattr(text_config, "classifier_from_token", [])
     assert len(tokens) > 0
 
     language_model = _get_language_model_for_seq_cls(model)
@@ -543,9 +628,10 @@ def load_weights_no_post_processing(model, weights: Iterable[tuple[str, torch.Te
     using_vlm_head = is_vlm and hasattr(language_model, "score")
 
     language_model.lm_head = ParallelLMHead(
-        text_config.vocab_size, text_config.hidden_size, quant_config=quant_config
+        text_config.vocab_size,
+        text_config.hidden_size,
     )
-    if text_config.tie_word_embeddings:
+    if language_model.config.get_text_config().tie_word_embeddings:
         # embed_tokens is the assumed name for input embeddings. If the model does not
         # have this attribute, we fall back to get_input_embeddings(), which is used by
         # the Transformers modeling backend.
@@ -558,11 +644,8 @@ def load_weights_no_post_processing(model, weights: Iterable[tuple[str, torch.Te
         language_model.lm_head = language_model.lm_head.tie_weights(embed_tokens)
 
     with _disable_seq_cls_loading_on_inner_model(language_model, is_vlm):
-        pooling_model_cls = next(
-            x for x in type(model).__mro__ if x.__name__ == "ModelForPooling"
-        )
-        # Skip ModelForSequenceClassification in MRO to avoid infinite recursion
-        loaded_weights = pooling_model_cls.load_weights(model, weights)
+        # Bypass ModelForSequenceClassification to avoid infinite recursion
+        loaded_weights = model._load_pooling_model_weights(weights)
 
     from vllm.tokenizers import get_tokenizer
 
@@ -588,10 +671,11 @@ def load_weights_no_post_processing(model, weights: Iterable[tuple[str, torch.Te
     )
     loaded_weights.add(score_weight_name)
 
-    lm_head_name = "lm_head.weight"
+    lm_head_name: str | None = "lm_head.weight"
     if hf_to_vllm_mapper := getattr(model, "hf_to_vllm_mapper", None):
         lm_head_name = hf_to_vllm_mapper._map_name(lm_head_name)
-    loaded_weights.discard(lm_head_name)
+    if lm_head_name is not None:
+        loaded_weights.discard(lm_head_name)
     return loaded_weights
 
 

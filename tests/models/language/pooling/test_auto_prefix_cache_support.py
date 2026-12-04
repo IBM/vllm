@@ -9,7 +9,7 @@ from tests.models.language.pooling.embed_utils import run_embedding_correctness_
 
 @pytest.mark.parametrize(
     "model",
-    ["jason9693/Qwen2.5-1.5B-apeach"],
+    ["vllm-project/Qwen2.5-1.5B-apeach"],
 )
 @pytest.mark.parametrize("dtype", ["half"])
 def test_classify_models(
@@ -25,7 +25,8 @@ def test_classify_models(
     with vllm_runner(
         model, max_model_len=512, dtype=dtype, enable_prefix_caching=True
     ) as vllm_model:
-        cache_config = vllm_model.llm.llm_engine.cache_config
+        vllm_config = vllm_model.llm.llm_engine.vllm_config
+        cache_config = vllm_config.cache_config
         assert cache_config.enable_prefix_caching
 
         # First Run
@@ -74,7 +75,8 @@ def test_embed_models(
         max_model_len=None,
         enable_prefix_caching=True,
     ) as vllm_model:
-        cache_config = vllm_model.llm.llm_engine.cache_config
+        vllm_config = vllm_model.llm.llm_engine.vllm_config
+        cache_config = vllm_config.cache_config
         assert cache_config.enable_prefix_caching
 
         # First Run
@@ -96,9 +98,9 @@ def test_embed_models(
 @pytest.mark.parametrize(
     "model",
     [
-        "intfloat/e5-small",
+        "vllm-project/e5-small",
         "Alibaba-NLP/gte-Qwen2-1.5B-instruct",  # is_causal == False
-        "papluca/xlm-roberta-base-language-detection",
+        "vllm-project/xlm-roberta-base-language-detection",
     ],
 )
 @pytest.mark.parametrize("dtype", ["half"])
@@ -106,5 +108,6 @@ def test_non_causal_models(
     hf_runner, vllm_runner, example_prompts, model: str, dtype: str
 ) -> None:
     with vllm_runner(model, max_model_len=512, dtype=dtype) as vllm_model:
-        cache_config = vllm_model.llm.llm_engine.cache_config
+        vllm_config = vllm_model.llm.llm_engine.vllm_config
+        cache_config = vllm_config.cache_config
         assert not cache_config.enable_prefix_caching

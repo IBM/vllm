@@ -4,14 +4,10 @@
 
 from typing import Literal
 
-from pydantic import Field
-from pydantic.dataclasses import dataclass
-
 from vllm.config.utils import config
 
 
 @config
-@dataclass
 class KVEventsConfig:
     """Configuration for KV event publishing."""
 
@@ -20,7 +16,7 @@ class KVEventsConfig:
     Events can be published externally by zmq using the event publisher config.
     """
 
-    publisher: Literal["null", "zmq"] = Field(default=None)
+    publisher: Literal["null", "zmq"] = None  # type: ignore[assignment]
     """The publisher to use for publishing kv events. Can be "null", "zmq".
     """
 
@@ -35,6 +31,8 @@ class KVEventsConfig:
     buffer_steps: int = 10_000
     """The number of steps to cache for replay endpoint. Will only save
     events from the last N steps for the replay endpoint.
+
+    The replay socket's send high-water mark is 2 * (buffer_steps + 1).
     """
 
     hwm: int = 100_000

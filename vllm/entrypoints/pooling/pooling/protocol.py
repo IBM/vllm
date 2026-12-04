@@ -1,25 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import time
-from typing import Any, Generic, TypeAlias, TypeVar
+from typing import Annotated, Generic, TypeAlias, TypeVar
 
-from pydantic import (
-    Field,
-)
+from pydantic import BeforeValidator, Field
 
 from vllm import PoolingParams
-from vllm.config.pooler import get_use_activation
-from vllm.entrypoints.openai.engine.protocol import OpenAIBaseModel, UsageInfo
-from vllm.entrypoints.pooling.base.protocol import (
+from vllm.config import ModelConfig
+from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel, UsageInfo
+from vllm.renderers import TokenizeParams
+from vllm.tasks import PoolingTask
+from vllm.utils import random_uuid
+
+from ..base.protocol import (
     ChatRequestMixin,
     ClassifyRequestMixin,
     CompletionRequestMixin,
     EmbedRequestMixin,
     EncodingRequestMixin,
+    FixedMaxLenTokenizeParamsMixin,
     PoolingBasicRequestMixin,
+    reject_removed_pooling_parameters,
 )
-from vllm.tasks import PoolingTask
-from vllm.utils import random_uuid
 
 
 class PoolingCompletionRequest(
@@ -27,32 +29,32 @@ class PoolingCompletionRequest(
     CompletionRequestMixin,
     EmbedRequestMixin,
     ClassifyRequestMixin,
+    FixedMaxLenTokenizeParamsMixin,
 ):
     task: PoolingTask | None = None
 
     def to_pooling_params(self):
         return PoolingParams(
-            truncate_prompt_tokens=self.truncate_prompt_tokens,
+            task=self.task,
+            use_activation=self.use_activation,
             dimensions=self.dimensions,
-            use_activation=get_use_activation(self),
         )
 
 
 class PoolingChatRequest(
-    PoolingBasicRequestMixin, ChatRequestMixin, EmbedRequestMixin, ClassifyRequestMixin
+    PoolingBasicRequestMixin,
+    ChatRequestMixin,
+    EmbedRequestMixin,
+    ClassifyRequestMixin,
+    FixedMaxLenTokenizeParamsMixin,
 ):
     task: PoolingTask | None = None
 
-    mm_processor_kwargs: dict[str, Any] | None = Field(
-        default=None,
-        description=("Additional kwargs to pass to the HF processor."),
-    )
-
     def to_pooling_params(self):
         return PoolingParams(
-            truncate_prompt_tokens=self.truncate_prompt_tokens,
+            task=self.task,
+            use_activation=self.use_activation,
             dimensions=self.dimensions,
-            use_activation=get_use_activation(self),
         )
 
 
@@ -63,8 +65,18 @@ class IOProcessorRequest(PoolingBasicRequestMixin, EncodingRequestMixin, Generic
     data: T
     task: PoolingTask = "plugin"
 
+    def build_tok_params(self, model_config: ModelConfig) -> TokenizeParams:
+        return self._build_pooling_tok_params(
+            model_config,
+            add_special_tokens=not model_config.is_encoder_decoder,
+            max_total_tokens=model_config.max_model_len,
+            max_output_tokens=0,
+        )
+
     def to_pooling_params(self):
-        return PoolingParams()
+        return PoolingParams(
+            task=self.task,
+        )
 
 
 class IOProcessorResponse(OpenAIBaseModel, Generic[T]):
@@ -81,9 +93,10 @@ class IOProcessorResponse(OpenAIBaseModel, Generic[T]):
     """
 
 
-PoolingRequest: TypeAlias = (
-    PoolingCompletionRequest | PoolingChatRequest | IOProcessorRequest
-)
+PoolingRequest: TypeAlias = Annotated[
+    PoolingCompletionRequest | PoolingChatRequest | IOProcessorRequest,
+    BeforeValidator(reject_removed_pooling_parameters),
+]
 
 
 class PoolingResponseData(OpenAIBaseModel):

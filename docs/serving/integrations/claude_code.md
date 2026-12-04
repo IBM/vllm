@@ -60,6 +60,9 @@ The environment variables:
 !!! tip
     You can add these environment variables to your shell profile (e.g., `.bashrc`, `.zshrc`), Claude Code configuration file (`~/.claude/settings.json`), or create a wrapper script for convenience.
 
+!!! warning
+    Claude Code recently started injecting a per-request hash in the system prompt, which can defeat [prefix caching](../../design/prefix_caching.md) because the prompt changes on every request, causing greatly reduced performance. This is addressed automatically in vLLM versions > 0.17.1 but for older versions `"CLAUDE_CODE_ATTRIBUTION_HEADER": "0"` should be added to the `"env"` section of `~/.claude/settings.json` (see this [blog post](https://unsloth.ai/docs/basics/claude-code#fixing-90-slower-inference-in-claude-code) from Unsloth).
+
 ## Testing the Setup
 
 Once Claude Code launches, try a simple prompt to verify the connection:
@@ -73,5 +76,7 @@ If the model responds correctly, your setup is working. You can now use Claude C
 **Connection refused**: Ensure vLLM is running and accessible at the specified URL. Check that the port matches.
 
 **Tool calls not working**: Verify that your model supports tool calling and that you've enabled it with the correct `--tool-call-parser` flag. See [Tool Calling](../../features/tool_calling.md).
+
+**WebSearch fails with `tool type 'web_search_...' is not supported`**: Claude Code's WebSearch tool relies on Anthropic's server-side web search tool, which runs on Anthropic's servers. vLLM does not run server tools and rejects requests that include them with a 400. Use an MCP server that provides web search instead.
 
 **Model not found**: Ensure the `--served-model-name` matches the model names in your environment variables. You cannot use model names with `/` in them, such as `openai/gpt-oss-120b` directly from Huggingface, so beware of that limitation with Claude Code.

@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, is_dataclass
 
 import pytest
 import torch
 import torch.nn.functional as F
 
-from vllm.utils.import_utils import has_triton_kernels
+from vllm.platforms import current_platform
+from vllm.utils.import_utils import get_triton_kernels_version, has_triton_kernels
 
 if not has_triton_kernels():
     pytest.skip(
@@ -15,19 +16,32 @@ if not has_triton_kernels():
     )
 
 import triton_kernels.swiglu
-from triton_kernels.matmul_ogs import FlexCtx, PrecisionConfig
+
+if get_triton_kernels_version() == "3.8":
+    # 3.8: matmul_ogs -> matmul, matmul_ogs_details -> matmul_details
+    import triton_kernels.matmul_details.opt_flags as opt_flags
+    from triton_kernels.matmul import FlexCtx, PrecisionConfig
+else:
+    import triton_kernels.matmul_ogs_details.opt_flags as opt_flags
+    from triton_kernels.matmul_ogs import FlexCtx, PrecisionConfig
 from triton_kernels.numerics import InFlexData
 from triton_kernels.numerics_details.mxfp import downcast_to_mxfp, upcast_from_mxfp
 from triton_kernels.tensor import FP4, convert_layout, wrap_torch_tensor
 from triton_kernels.tensor_details import layout
 from triton_kernels.testing import assert_close
 
-from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
-from vllm.model_executor.layers.fused_moe.gpt_oss_triton_kernels_moe import (
+from vllm.model_executor.layers.fused_moe.config import mxfp4_w4a16_moe_quant_config
+from vllm.model_executor.layers.fused_moe.experts.gpt_oss_triton_kernels_moe import (
+    _sm12x_block_m,
     triton_kernel_moe_forward,
 )
-from vllm.model_executor.layers.utils import shuffle_weight
+from vllm.model_executor.layers.fused_moe.oracle import mxfp4 as mxfp4_oracle
+from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+from vllm.model_executor.layers.quantization.utils import mxfp4_utils
+from vllm.model_executor.layers.quantization.utils.mxfp4_utils import mx_scale_kwargs
 from vllm.utils.math_utils import round_up
+
+from .utils import mxfp4_w_layouts, shuffle_weight
 
 
 def deshuffle(w: torch.Tensor):
@@ -90,10 +104,18 @@ def init_compute_data(M, K, N, E, a_dtype: str, w_dtype: str, num_warps: int):
     if w_dtype != "mx4":
         pytest.skip("NYI")
     else:  # quantize to mx4
-        # careful on the padding here, the activation padding need to be
-        # multiple of 64, the actual engine is not implemented
-        w1_bottom_pad = round_up(w1_tri.shape[1], 64) - w1_tri.shape[1]
-        w1_right_pad = round_up(w1_tri.shape[2], 128) - w1_tri.shape[2]
+        # Padding alignment depends on the platform.  On CDNA4 the scale
+        # swizzle requires SCALE_K % 8 == 0 (K % 256) and
+        # SCALE_N % 32 == 0 (2*N % 512), matching the production
+        # alignment in mxfp4_round_up_hidden_size_and_intermediate_size.
+        # On CUDA (Hopper) the scale layout pads internally, so the
+        # original 64/128 alignment is sufficient.
+        if current_platform.is_rocm():
+            k_align, n2_align = 256, 512
+        else:
+            k_align, n2_align = 64, 128
+        w1_bottom_pad = round_up(w1_tri.shape[1], k_align) - w1_tri.shape[1]
+        w1_right_pad = round_up(w1_tri.shape[2], n2_align) - w1_tri.shape[2]
 
         w2_bottom_pad = w1_right_pad // 2
         w2_right_pad = w1_bottom_pad
@@ -122,12 +144,12 @@ def init_compute_data(M, K, N, E, a_dtype: str, w_dtype: str, num_warps: int):
 
         x_tri = F.pad(x_tri, (0, x_pad, 0, 0), mode="constant", value=0)
 
-        w_layout, w_layout_opts = layout.make_default_matmul_mxfp4_w_layout(mx_axis=1)
-        w_scale_layout, w_scale_layout_opts = (
-            layout.make_default_matmul_mxfp4_w_scale_layout(
-                mx_axis=1, num_warps=num_warps
-            )
-        )
+        (
+            w_layout,
+            w_layout_opts,
+            w_scale_layout,
+            w_scale_layout_opts,
+        ) = mxfp4_w_layouts(mx_axis=1, num_warps=num_warps)
 
         w1_tri, w1_scale_tri = downcast_to_mxfp(w1_tri, torch.uint8, axis=1)
         w1 = upcast_from_mxfp(w1_tri, w1_scale_tri, torch.bfloat16, axis=1)
@@ -154,10 +176,10 @@ def init_compute_data(M, K, N, E, a_dtype: str, w_dtype: str, num_warps: int):
         )
 
         pc1 = PrecisionConfig(
-            weight_scale=w1_scale_tri, flex_ctx=FlexCtx(rhs_data=InFlexData())
+            **mx_scale_kwargs(w1_scale_tri), flex_ctx=FlexCtx(rhs_data=InFlexData())
         )
         pc2 = PrecisionConfig(
-            weight_scale=w2_scale_tri, flex_ctx=FlexCtx(rhs_data=InFlexData())
+            **mx_scale_kwargs(w2_scale_tri), flex_ctx=FlexCtx(rhs_data=InFlexData())
         )
 
         # tucuate so the rest can run properly
@@ -270,8 +292,6 @@ class Case:
 @pytest.mark.parametrize("num_token", [2])
 @pytest.mark.parametrize("tp", [1, 2, 4, 8])
 def test_equiv(num_token, a_dtype, w_dtype, tp, workspace_init):
-    from triton_kernels.tensor_details import layout
-
     if not hasattr(layout, "make_default_matmul_mxfp4_w_layout"):
         pytest.skip("make_default_matmul_mxfp4_w_layout not available")
 
@@ -298,12 +318,29 @@ def test_equiv(num_token, a_dtype, w_dtype, tp, workspace_init):
         pc2,
     ) = init_compute_data(M, K, N, E, a_dtype, w_dtype, num_warps=8)
 
-    quant_config = FusedMoEQuantConfig.make(
-        w1_bias=w1_bias_tri,
-        w2_bias=w2_bias_tri,
-        w1_scale=pc1,
-        w2_scale=pc2,
-    )
+    if any(
+        current_platform.is_device_capability_family(family)
+        for family in (100, 110, 120)
+    ):
+        # Mirrors `_swizzle_mxfp4`.
+        constraints = {
+            "is_persistent": True,
+            "epilogue_subtile": 1,
+        }
+        opt_flags.update_opt_flags_constraints(constraints)
+
+    if a_dtype == "bf16" and w_dtype == "mx4":
+        quant_config = mxfp4_w4a16_moe_quant_config(
+            w1_scale=pc1,
+            w2_scale=pc2,
+            w1_bias=w1_bias_tri,
+            w2_bias=w2_bias_tri,
+        )
+    else:
+        raise NotImplementedError(
+            f"Quantization configuration for activation={a_dtype} and weight={w_dtype} "
+            f"has not been implemented."
+        )
 
     out_triton_monolithic = triton_kernel_moe_forward(
         hidden_states=x_tri,
@@ -328,6 +365,65 @@ def test_equiv(num_token, a_dtype, w_dtype, tp, workspace_init):
     assert_close(ref=out_ref, tri=out_triton_monolithic, maxtol=0.025, rmstol=0.005)
 
 
+@pytest.mark.parametrize(
+    ("num_rows", "num_experts", "expected"),
+    [
+        (4, 32, 16),  # bs=1 decode: below the 16-row floor
+        (32 * 20, 32, 32),  # 20 tokens/expert rounds up to 32
+        (32 * 33, 32, 32),  # heuristic would pick 64; capped for 99KB smem
+        (12000, 32, 32),  # prefill: heuristic would pick 128
+    ],
+)
+def test_sm12x_block_m(num_rows, num_experts, expected):
+    assert _sm12x_block_m(num_rows, num_experts) == expected
+
+
+@pytest.mark.parametrize(
+    ("family", "marlin_first"), [(None, False), (100, False), (110, True), (120, True)]
+)
+def test_gpt_oss_priority_triton_vs_marlin(
+    monkeypatch: pytest.MonkeyPatch, family: int | None, marlin_first: bool
+):
+    """MARLIN stays the default on SM110 (unbenchmarked) and SM12x (small tiles
+    only) while TRITON remains selectable explicitly."""
+    monkeypatch.setattr(mxfp4_oracle.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        mxfp4_oracle.current_platform,
+        "is_device_capability_family",
+        lambda f: f == family,
+    )
+    order = mxfp4_oracle._get_priority_backends_for_gpt_oss()
+    triton_first = order.index(Mxfp4MoeBackend.TRITON) < order.index(
+        Mxfp4MoeBackend.MARLIN
+    )
+    assert triton_first is not marlin_first
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA-only constraints")
+@pytest.mark.parametrize("family", [110, 120])
+def test_swizzle_mxfp4_pins_epilogue_subtile(
+    monkeypatch: pytest.MonkeyPatch, family: int
+):
+    """Without epilogue_subtile=1 the opt_flags heuristic picks a subtiled
+    epilogue with SWAP_XW, which fails to compile in matmul_ogs (#61374)."""
+    monkeypatch.setattr(
+        mxfp4_utils.current_platform, "is_device_capability", lambda cap: False
+    )
+    monkeypatch.setattr(
+        mxfp4_utils.current_platform,
+        "is_device_capability_family",
+        lambda f: f == family,
+    )
+    monkeypatch.setattr(opt_flags, "_opt_flags_constraints", {})
+    w = torch.zeros(1, 256, 128, dtype=torch.uint8, device="cuda")
+    scale = torch.zeros(1, 256, 8, dtype=torch.uint8, device="cuda")
+    mxfp4_utils._swizzle_mxfp4(w, scale)
+    assert opt_flags._opt_flags_constraints == {
+        "is_persistent": True,
+        "epilogue_subtile": 1,
+    }
+
+
 def test_unit_shuffle():
     N = ModelConfig.intermediate_size
     K = ModelConfig.hidden_size
@@ -348,3 +444,99 @@ def test_unit_shuffle():
     )
 
     assert_close(ref=out_ref, tri=out)
+
+
+@pytest.mark.parametrize("n_tokens", [1, 33, 512])
+@pytest.mark.parametrize("n_experts,topk", [(32, 4), (128, 4)])
+def test_routing_data_from_sparse_topk_parity(n_tokens, n_experts, topk):
+    """routing_data_from_sparse_topk must produce routing structures
+    identical to make_routing_data for the same topk result."""
+    from vllm.model_executor.layers.fused_moe.experts import (
+        gpt_oss_triton_kernels_moe as gptoss_moe,
+    )
+
+    make_routing_data = gptoss_moe.make_routing_data
+    routing_data_from_sparse_topk = gptoss_moe.routing_data_from_sparse_topk
+
+    if gptoss_moe.triton_kernels_version == "3.5.1":
+        pytest.skip("SparseMatrix path requires triton_kernels v3.6.0+")
+
+    from triton_kernels.topk import topk as topk_fn
+
+    torch.manual_seed(0)
+    logits = torch.randn(n_tokens, n_experts, dtype=torch.bfloat16, device="cuda")
+    sparse_topk = topk_fn(logits, topk, apply_softmax=True)
+    assert not isinstance(sparse_topk, tuple)
+
+    rd_new, gather_new, scatter_new = routing_data_from_sparse_topk(
+        sparse_topk, n_experts
+    )
+    rd_ref, gather_ref, scatter_ref = make_routing_data(
+        sparse_topk.indx.to(torch.long), sparse_topk.vals, n_experts
+    )
+
+    def assert_equivalent(new, ref, path="RoutingData"):
+        """Recursively compare tensor-valued leaves of routing structures."""
+        if isinstance(ref, torch.Tensor):
+            torch.testing.assert_close(new, ref, msg=lambda m: f"{path}: {m}")
+        elif isinstance(ref, (int, float, bool, str)) or ref is None:
+            assert new == ref, f"{path}: {new!r} != {ref!r}"
+        elif is_dataclass(ref):
+            for f in fields(ref):
+                assert_equivalent(
+                    getattr(new, f.name), getattr(ref, f.name), f"{path}.{f.name}"
+                )
+        elif callable(ref):
+            assert callable(new), f"{path}: callable vs {type(new)}"
+        elif hasattr(ref, "__dict__"):
+            for k, v in vars(ref).items():
+                assert_equivalent(getattr(new, k), v, f"{path}.{k}")
+        elif hasattr(type(ref), "__slots__"):
+            for k in type(ref).__slots__:
+                assert_equivalent(getattr(new, k), getattr(ref, k), f"{path}.{k}")
+        else:
+            assert type(new) is type(ref), f"{path}: {type(new)} vs {type(ref)}"
+
+    assert_equivalent(rd_new, rd_ref)
+    if isinstance(gather_ref, torch.Tensor):
+        torch.testing.assert_close(gather_new, gather_ref)
+        torch.testing.assert_close(scatter_new, scatter_ref)
+        return
+    torch.testing.assert_close(gather_new.src_indx, gather_ref.src_indx)
+    torch.testing.assert_close(gather_new.dst_indx, gather_ref.dst_indx)
+    torch.testing.assert_close(scatter_new.src_indx, scatter_ref.src_indx)
+    torch.testing.assert_close(scatter_new.dst_indx, scatter_ref.dst_indx)
+
+
+@pytest.mark.parametrize("n_tokens", [1, 33, 4099])
+@pytest.mark.parametrize("n_experts,topk", [(128, 4), (256, 6)])
+def test_make_routing_data_tk38_matches_reference(n_tokens, n_experts, topk):
+    from vllm.model_executor.layers.fused_moe.experts import (
+        gpt_oss_triton_kernels_moe as gptoss_moe,
+    )
+
+    if gptoss_moe.triton_kernels_version != "3.8":
+        pytest.skip("requires triton_kernels 3.8")
+
+    torch.manual_seed(0)
+    topk_ids = torch.stack(
+        [torch.randperm(n_experts, device="cuda")[:topk] for _ in range(n_tokens)]
+    ).to(torch.int32)
+    topk_ids[torch.rand(topk_ids.shape, device="cuda") < 0.5] = -1
+    topk_weights = torch.rand(topk_ids.shape, device="cuda")
+
+    routing, gather_tok, scatter_tok = gptoss_moe.make_routing_data(
+        topk_ids, topk_weights, n_experts
+    )
+
+    flat = topk_ids.reshape(-1).to(torch.int64)
+    order = torch.argsort(flat.clamp(min=0), stable=True)
+    counts = torch.bincount(flat.clamp(min=0), minlength=n_experts).to(torch.int32)
+    weights = topk_weights.reshape(-1) * (flat >= 0).to(torch.float32)
+
+    assert torch.equal(routing.ragged.slice_sizes, counts)
+    assert torch.equal(gather_tok, (order // topk).to(torch.int32))
+    assert torch.equal(scatter_tok, gather_tok)
+    assert torch.equal(routing.gate_scal, weights[order])
+    assert routing.n_expts_act == topk
+    assert routing.n_valid == flat.numel()

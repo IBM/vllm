@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from copy import copy
-from typing import Optional, cast
+from typing import cast
 
 from vllm.outputs import CompletionOutput
 from vllm.sampling_params import RequestOutputKind, SamplingParams
@@ -53,7 +53,7 @@ class ParentRequest:
         self,
         index: int,
     ) -> SamplingParams:
-        """Efficiently obtain child `sampling_params`
+        """Efficiently obtain child `sampling_params`.
 
         If `sampling_params.seed` is not `None` then
         each child request requires a unique clone of
@@ -64,6 +64,7 @@ class ParentRequest:
 
         Returns:
           Child `sampling_params` instance.
+
         """
         seed = self.sampling_params.seed
         if self.cached_child_sampling_params:
@@ -88,6 +89,7 @@ class ParentRequest:
 
         Returns:
           (request ID, sampling_params) tuple
+
         """
         child_req_id = f"{index}_{self.request_id}"
         self.child_requests.add(child_req_id)
@@ -133,7 +135,7 @@ class ParentRequest:
 
     @staticmethod
     def observe_finished_request(
-        parent_req: Optional["ParentRequest"],
+        parent_req: "ParentRequest | None",
         iteration_stats: IterationStats,
         num_generation_tokens: int,
     ):

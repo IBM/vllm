@@ -1,181 +1,360 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Utility helpers for NVFP4 + FlashInfer fused-MoE path"""
+"""Utility helpers for NVFP4 + FlashInfer fused-MoE path."""
 
 from typing import TYPE_CHECKING
 
 import torch
 
-import vllm.model_executor.layers.fused_moe.modular_kernel as mk
-from vllm import _custom_ops as ops
+import vllm.envs as envs
 from vllm.logger import init_logger
-from vllm.model_executor.layers.fused_moe.config import (
-    FusedMoEConfig,
-    FusedMoEParallelConfig,
-    RoutingMethodType,
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
+    align_fp4_moe_hidden_dim_for_fi,
+    align_fp4_moe_weights_for_fi,
 )
-from vllm.model_executor.layers.fused_moe.flashinfer_cutlass_prepare_finalize import (  # noqa: E501
-    create_flashinfer_prepare_finalize,
-)
-from vllm.model_executor.layers.quantization.utils.quant_utils import (
-    QuantKey,
-    kNvfp4Dynamic,
-    kNvfp4Static,
+from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
     swizzle_blockscale,
 )
-from vllm.platforms import current_platform
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    amax_for_moe_activation_quant,
+)
+from vllm.model_executor.utils import replace_parameter
 
 if TYPE_CHECKING:
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
     from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
         NvFp4MoeBackend,
     )
 
 logger = init_logger(__name__)
 
-
 __all__ = [
     "reorder_w1w3_to_w3w1",
-    "build_flashinfer_fp4_cutlass_moe_prepare_finalize",
 ]
-
-#
-# Methods used by the oracle for kernel selection.
-#
-
-
-def _supports_current_device() -> bool:
-    """Supports only Blackwell-family GPUs."""
-    p = current_platform
-    return p.is_cuda() and p.is_device_capability_family(100)
-
-
-def _supports_no_act_and_mul() -> bool:
-    """Does not support non-gated MoE (i.e. Nemotron-Nano)."""
-    return False
-
-
-def _supports_quant_scheme(
-    weight_key: QuantKey | None,
-    activation_key: QuantKey | None,
-) -> bool:
-    """Supports Nvfp4 quantization."""
-    SUPPORTED_W_A = [
-        (kNvfp4Static, kNvfp4Dynamic),
-    ]
-    return (weight_key, activation_key) in SUPPORTED_W_A
-
-
-def _supports_activation(activation: str) -> bool:
-    """Supports silu activation only."""
-    return activation in ["silu"]
-
-
-def _supports_routing_method(
-    routing_method: RoutingMethodType,
-) -> bool:
-    """Monolithic kernels need to express router support."""
-    # NOTE(rob): potentially allow others here. This is a conservative list.
-    return routing_method in [
-        RoutingMethodType.DeepSeekV3,
-        RoutingMethodType.Renormalize,
-        RoutingMethodType.RenormalizeNaive,
-        RoutingMethodType.Llama4,
-    ]
-
-
-def _supports_parallel_config(moe_parallel_config: FusedMoEParallelConfig) -> bool:
-    """Supports EP."""
-    return True
-
-
-def is_supported_config_trtllm(
-    moe_config: FusedMoEConfig,
-    weight_key: QuantKey | None,
-    activation_key: QuantKey | None,
-    activation_format: mk.FusedMoEActivationFormat,
-) -> tuple[bool, str | None]:
-    """
-    This method mirrors mk.FusedMoEPermuteExpertsUnpermute.is_supported_config
-    """
-
-    def _make_reason(reason: str) -> str:
-        return f"kernel does not support {reason}"
-
-    if not _supports_current_device():
-        return False, _make_reason("current device")
-    elif not (moe_config.is_act_and_mul or _supports_no_act_and_mul()):
-        return False, _make_reason("no act_and_mul MLP layer")
-    elif not _supports_activation(moe_config.activation):
-        return False, _make_reason(f"{moe_config.activation} activation")
-    elif not _supports_quant_scheme(weight_key, activation_key):
-        return False, _make_reason("quantization scheme")
-    elif not _supports_parallel_config(moe_config.moe_parallel_config):
-        return False, _make_reason("parallel config")
-    elif not _supports_routing_method(moe_config.routing_method):
-        return False, _make_reason("routing method")
-    elif activation_format != mk.FusedMoEActivationFormat.Standard:
-        return False, _make_reason("activation format")
-
-    return True, None
 
 
 def reorder_w1w3_to_w3w1(
     weight: torch.Tensor, scale: torch.Tensor, dim: int = -2
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Re-order the concatenated `[w1, w3]` tensors to `[w3, w1]`"""
+    """Re-order concatenated `[w1, w3]` tensors to `[w3, w1]` in-place.
+
+    `weight` and `scale` must be contiguous; they remain contiguous on return.
+    """
+    assert weight.is_contiguous(), "weight must be contiguous"
+    assert scale.is_contiguous(), "scale must be contiguous"
     size = weight.size(dim)
     assert size % 2 == 0, f"Expected even size in dim {dim}, got {size}"
     half = size // 2
+    d = dim % weight.dim()
 
-    w1, w3 = weight.split(half, dim=dim)
-    s1, s3 = scale.split(half, dim=dim)
+    # 64 MB transient cap
+    bytes_per_row = max(
+        weight.numel() // size * weight.element_size(),
+        scale.numel() // size * scale.element_size(),
+    )
+    chunk = max(1, min(half, (64 << 20) // max(bytes_per_row, 1)))
+
+    fa, fb = [slice(None)] * weight.dim(), [slice(None)] * weight.dim()
+    for off in range(0, half, chunk):
+        end = min(off + chunk, half)
+        fa[d], fb[d] = slice(off, end), slice(half + off, half + end)
+        a, b = tuple(fa), tuple(fb)
+        for t in (weight, scale):
+            tmp = t[b].clone()
+            t[b] = t[a]
+            t[a] = tmp
+
+    return weight, scale
+
+
+def interleave_linear_and_gate(
+    x: torch.Tensor,
+    group_size: int = 64,
+    dim: int = -1,
+) -> torch.Tensor:
+    """Interleave gate and linear weight rows for CuteDSL wrapper."""
+    sizes = x.size()
+    dim = dim % x.dim()
+    assert sizes[dim] % (group_size * 2) == 0, (
+        f"dim {dim} size {sizes[dim]} must be divisible by {group_size * 2}"
+    )
+    prev_sizes = sizes[:dim]
+    post_sizes = sizes[dim + 1 :]
+    x = x.view(*prev_sizes, 2, sizes[dim] // (group_size * 2), group_size, *post_sizes)
+    x = x.transpose(dim, dim + 1).contiguous().view(*sizes)
+    return x
+
+
+def reorder_w13_to_w31_for_flashinfer_cutedsl(
+    activation: MoEActivation,
+    w13: torch.Tensor,
+    w13_scale: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Normalize gated w13 rows to the [up; gate] order used by FlashInfer."""
+    if activation == MoEActivation.SWIGLUOAI:
+        # gpt-oss checkpoints store w13 interleaved as [gate0, up0, gate1, ...].
+        gate, up = w13[:, 0::2], w13[:, 1::2]
+        gate_scale, up_scale = w13_scale[:, 0::2], w13_scale[:, 1::2]
+        return (
+            torch.cat([up, gate], dim=1).contiguous(),
+            torch.cat([up_scale, gate_scale], dim=1).contiguous(),
+        )
+
+    half = w13.shape[1] // 2
+    return (
+        torch.cat([w13[:, half:], w13[:, :half]], dim=1).contiguous(),
+        torch.cat([w13_scale[:, half:], w13_scale[:, :half]], dim=1).contiguous(),
+    )
+
+
+# EPLB needs contiguous, expert-major scale Parameters rather than MMA views.
+_LOCALIZED_SHARD_PARAMS = (
+    "w13_weight",
+    "w2_weight",
+    "w13_weight_scale_param",
+    "w2_weight_scale_param",
+)
+
+
+def _shard_nvfp4_moe_weights_per_die(layer, res, w13, w13_scale, w2, w2_scale):
+    """Shard FC1 intermediate rows and FC2 hidden rows across locality domains.
+
+    Slice weights and scales along N in [E, N, K] before swizzling each shard.
+    """
+    n = res.num_split
+    assert w13.shape[1] % n == 0 and w2.shape[1] % n == 0
+    n13, n2 = w13.shape[1] // n, w2.shape[1] // n
+    # Keep each interleaved 64-row up/gate pair in the same shard.
+    assert n13 % 128 == 0, (
+        f"per-die w13 rows {n13} must be a multiple of 128 (a whole up/gate "
+        "pair after interleave_linear_and_gate(group_size=64))"
+    )
+    # Weight-derived slice offsets require matching scale rows.
+    assert w13_scale.shape[1] == w13.shape[1], (
+        f"w13_scale dim1 {w13_scale.shape[1]} != w13 dim1 {w13.shape[1]}; "
+        "the per-die slice offsets would be wrong"
+    )
+    assert w2_scale.shape[1] == w2.shape[1], (
+        f"w2_scale dim1 {w2_scale.shape[1]} != w2 dim1 {w2.shape[1]}; "
+        "the per-die slice offsets would be wrong"
+    )
+
+    shards = []
+    for i in range(n):
+        pool = res.pools[i]
+        with torch.cuda.use_mem_pool(pool):
+            a, b = i * n13, i * n2
+            shard = {
+                # A single-expert slice is already contiguous; always allocate
+                # independent storage in this domain's pool.
+                "w13_weight": w13[:, a : a + n13, :].clone(
+                    memory_format=torch.contiguous_format
+                ),
+                "w2_weight": w2[:, b : b + n2, :].clone(
+                    memory_format=torch.contiguous_format
+                ),
+            }
+            # Register contiguous, expert-major scales for EPLB, not the MMA view.
+            # Keep each source alive until its asynchronous swizzle completes.
+            scale_shard = w13_scale[:, a : a + n13, :].contiguous()
+            shard["w13_weight_scale_param"] = swizzle_blockscale(scale_shard)
+            torch.cuda.current_stream(w13_scale.device).synchronize()
+            scale_shard = w2_scale[:, b : b + n2, :].contiguous()
+            shard["w2_weight_scale_param"] = swizzle_blockscale(scale_shard)
+            torch.cuda.current_stream(w2_scale.device).synchronize()
+
+        # Register shards for EPLB; Parameter wrapping preserves their pool storage.
+        for name in _LOCALIZED_SHARD_PARAMS:
+            param_name = f"localized{i}_{name}"
+            replace_parameter(layer, param_name, shard[name])
+            shard[name] = getattr(layer, param_name)
+
+        # Views preserve visibility of EPLB's in-place updates.
+        shard["w13_weight_scale"] = nvfp4_swizzled_scale_to_cutedsl_mma_view(
+            shard["w13_weight_scale_param"]
+        )
+        shard["w2_weight_scale"] = nvfp4_swizzled_scale_to_cutedsl_mma_view(
+            shard["w2_weight_scale_param"]
+        )
+        shards.append(shard)
+    return shards
+
+
+def prepare_nvfp4_moe_layer_for_flashinfer_cutedsl(
+    layer: "RoutedExperts",
+    w13: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w13_scale_2: torch.Tensor,
+    a13_scale: torch.Tensor,
+    w2: torch.Tensor,
+    w2_scale: torch.Tensor,
+    w2_scale_2: torch.Tensor,
+    a2_scale: torch.Tensor,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    """Prepare weights for the CuteDSL wrapper-based NvFP4 MoE backend.
+
+    Pads the runtime expert tensors to the kernel's GEMM alignment, converts
+    weight scale factors to the MMA layout expected by CuteDslMoEWrapper, and
+    interleaves w13 gate/linear rows for gated activations.
+    """
+    # Global scaling factors (same as other FlashInfer backends).
+    num_experts = w13.shape[0]
+    enable_eplb = layer.moe_config.moe_parallel_config.enable_eplb
+    a13_scale = amax_for_moe_activation_quant(a13_scale, enable_eplb).repeat(
+        num_experts
+    )
+    a2_scale = amax_for_moe_activation_quant(a2_scale, enable_eplb).repeat(num_experts)
+
+    gated = layer.activation.is_gated
+    if gated:
+        w13, w13_scale = reorder_w13_to_w31_for_flashinfer_cutedsl(
+            layer.activation, w13, w13_scale
+        )
+
+    # GEMM1's output dimension must be a multiple of 128: 2I for gated
+    # activations (also required by interleaving), but only I for non-gated.
+    # Keep the checkpoint tensors unchanged and pad only the kernel's runtime
+    # representation. Zero rows also make the padded GEMM2 contraction a no-op.
+    w13, w13_scale, w2, w2_scale, padded_intermediate = align_fp4_moe_weights_for_fi(
+        w13,
+        w13_scale,
+        w2,
+        w2_scale,
+        is_act_and_mul=gated,
+        min_alignment=64 if gated else 128,
+    )
+    layer.moe_config.intermediate_size_per_partition = padded_intermediate
+
+    # GEMM1 gathers full 256-element K tiles of activations and their scales
+    # without a K-tail predicate. Pad runtime weights to match; the MoE runner
+    # pads activations and trims the output using the original hidden size.
+    w13, w13_scale, w2, w2_scale, padded_hidden = align_fp4_moe_hidden_dim_for_fi(
+        w13, w13_scale, w2, w2_scale
+    )
+    if layer.moe_config.hidden_dim_unpadded is None:
+        layer.moe_config.hidden_dim_unpadded = layer.moe_config.hidden_dim
+    layer.moe_config.hidden_dim = padded_hidden
+
+    if gated:
+        # Interleave up/gate rows for the fused gated activation.
+        w13 = interleave_linear_and_gate(w13, group_size=64, dim=1)
+        w13_scale = interleave_linear_and_gate(w13_scale, group_size=64, dim=1)
+
+    # Shard after interleaving and before scale swizzling.
+    from vllm.distributed.localization import get_localized_resources
+
+    _localized_resources = get_localized_resources()
+    # FlashInfer's localized half-GEMM requires a gated activation.
+    if _localized_resources is not None and layer.activation.is_gated:
+        layer.localized_shards = _shard_nvfp4_moe_weights_per_die(
+            layer, _localized_resources, w13, w13_scale, w2, w2_scale
+        )
+
+        # Free originals before memory profiling so reclaimed storage is available
+        # for KV cache. Retain shape metadata; EPLB uses the registered shards.
+        if envs.VLLM_FLASHINFER_CUTEDSL_MOE_LOCALIZE_FREE_FULL_WEIGHTS:
+            # Surface asynchronous sharding errors before releasing source storage.
+            torch.accelerator.synchronize()
+            freed = 0
+            for _t in (w13, w2):
+                _st = _t.untyped_storage()
+                _n = _st.nbytes()
+                if _n:
+                    _st.resize_(0)
+                    freed += _n
+            if freed:
+                # Exclude original weights from EPLB in favor of shards.
+                layer.localized_freed_full_weight_names = (
+                    "w13_weight",
+                    "w2_weight",
+                )
+                logger.info_once(
+                    "[locality domains] freeing full-width MoE weights per layer "
+                    "(%.2f GiB here); shards keep the data",
+                    freed / (1024**3),
+                )
+
+    w13_scale = swizzle_blockscale(w13_scale)
+    w2_scale = swizzle_blockscale(w2_scale)
 
     return (
-        torch.cat([w3, w1], dim=dim).contiguous(),
-        torch.cat([s3, s1], dim=dim).contiguous(),
+        w13,
+        w13_scale,
+        w13_scale_2,
+        a13_scale,
+        w2,
+        w2_scale,
+        w2_scale_2,
+        a2_scale,
     )
 
 
-def build_flashinfer_fp4_cutlass_moe_prepare_finalize(
-    moe: FusedMoEConfig,
-) -> mk.FusedMoEPrepareAndFinalize:
-    """Create a FlashInfer CUTLASS fused-MoE prepare finalize kernel"""
-    use_dp = moe.moe_parallel_config.dp_size > 1
-    enable_alltoallv = moe.moe_parallel_config.all2all_backend == "flashinfer_all2allv"
-    return create_flashinfer_prepare_finalize(
-        use_dp=use_dp, use_nvfp4=True, enable_alltoallv=enable_alltoallv
+def nvfp4_swizzled_scale_to_cutedsl_mma_view(scale: torch.Tensor) -> torch.Tensor:
+    """View a swizzled (E, M_padded, K_sf_padded) block-scale tensor in the
+    MMA layout expected by the CuteDSL MoE kernel.
+
+    The returned tensor aliases `scale`'s storage, so in-place updates of the
+    registered Parameter (weight reloads, EPLB rearrangement) are visible to
+    the kernel with no extra bookkeeping.
+    """
+    from flashinfer.cute_dsl.utils import convert_sf_to_mma_layout
+
+    num_experts, m_padded, k_sf_padded = scale.shape
+    mma_view = convert_sf_to_mma_layout(
+        scale.reshape(num_experts * m_padded, k_sf_padded),
+        m=m_padded,
+        k=k_sf_padded * 16,
+        num_groups=num_experts,
+        sf_vec_size=16,
     )
+    assert mma_view.data_ptr() == scale.data_ptr(), (
+        "convert_sf_to_mma_layout no longer returns a view of its input; "
+        "the quant config would go stale after weight updates."
+    )
+    return mma_view
 
 
 def prepare_static_weights_for_trtllm_fp4_moe(
-    # args_dequant,
-    # args,
-    gemm1_weights,
-    gemm2_weights,
-    gemm1_scales_linear_fp4_bytes,
-    gemm2_scales_linear_fp4_bytes,
-    hidden_size,
-    intermediate_size,
-    num_experts,
-):
+    gemm1_weights: torch.Tensor,
+    gemm2_weights: torch.Tensor,
+    gemm1_scales_linear_fp4_bytes: torch.Tensor,
+    gemm2_scales_linear_fp4_bytes: torch.Tensor,
+    hidden_size: int,
+    intermediate_size: int,
+    num_experts: int,
+    is_gated_activation: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Shuffle NVFP4 weights into the FlashInfer TRT-LLM layout."""
     from flashinfer import nvfp4_block_scale_interleave
     from flashinfer.fused_moe.core import (
         _maybe_get_cached_w3_w1_permute_indices,
         get_w2_permute_indices_with_cache,
     )
 
-    _cache_permute_indices: dict[torch.Size, torch.Tensor] = {}
-    """Prepare quantized weights for kernel (done offline with weights)."""
+    permute_indices_cache: dict[tuple[object, ...], torch.Tensor] = {}
     epilogue_tile_m = 128  # FIXME: this depends on the kernel internals
+    gemm1_intermediate_size = (
+        2 * intermediate_size if is_gated_activation else intermediate_size
+    )
 
     # Convert quantized weights to proper formats
     gemm1_weights_fp4 = gemm1_weights.view(torch.float8_e4m3fn).reshape(
-        num_experts, 2 * intermediate_size, hidden_size // 2
+        num_experts, gemm1_intermediate_size, hidden_size // 2
     )  # packed fp4
     gemm1_scales_linear_fp4 = gemm1_scales_linear_fp4_bytes.view(
         torch.float8_e4m3fn
     ).reshape(
-        num_experts, 2 * intermediate_size, hidden_size // 16
+        num_experts, gemm1_intermediate_size, hidden_size // 16
     )  # fp8 scaling factors
 
     gemm2_weights_fp4 = gemm2_weights.view(torch.float8_e4m3fn).reshape(
@@ -185,83 +364,75 @@ def prepare_static_weights_for_trtllm_fp4_moe(
         torch.float8_e4m3fn
     ).reshape(num_experts, hidden_size, intermediate_size // 16)  # fp8 scaling factors
 
-    gemm1_weights_fp4_shuffled = []
-    gemm1_scales_fp4_shuffled = []
-    gemm2_weights_fp4_shuffled = []
-    gemm2_scales_fp4_shuffled = []
-    for i in range(num_experts):
-        # Calculate the permute indices for the following:
-        # 1. Reorder rows of W1 and scales for fused gated activation
-        # 2. Shuffle weights and scaling factors for transposed mma output
-        # for both w3_w1 and w2 weights and scale factors
-        permute_indices = _maybe_get_cached_w3_w1_permute_indices(
-            _cache_permute_indices,
-            gemm1_weights_fp4[i].view(torch.uint8),
-            epilogue_tile_m,
-        )
-        gemm1_weights_fp4_shuffled.append(
-            gemm1_weights_fp4[i]
-            .view(torch.uint8)[permute_indices.to(gemm1_weights_fp4.device)]
-            .contiguous()
-        )
-
-        permute_sf_indices = _maybe_get_cached_w3_w1_permute_indices(
-            _cache_permute_indices,
-            gemm1_scales_linear_fp4[i].view(torch.uint8),
-            epilogue_tile_m,
-            num_elts_per_sf=16,
-        )
-        gemm1_scales_fp4_shuffled.append(
-            nvfp4_block_scale_interleave(
-                gemm1_scales_linear_fp4[i]
-                .view(torch.uint8)[
-                    permute_sf_indices.to(gemm1_scales_linear_fp4.device)
-                ]
-                .contiguous()
-            )
-        )
-
-        permute_indices = get_w2_permute_indices_with_cache(
-            _cache_permute_indices,
-            gemm2_weights_fp4[i].view(torch.uint8),
-            epilogue_tile_m,
-        )
-        gemm2_weights_fp4_shuffled.append(
-            gemm2_weights_fp4[i]
-            .view(torch.uint8)[permute_indices.to(gemm2_weights_fp4.device)]
-            .contiguous()
-        )
-
-        permute_sf_indices = get_w2_permute_indices_with_cache(
-            _cache_permute_indices,
-            gemm2_scales_linear_fp4[i].view(torch.uint8),
-            epilogue_tile_m,
-            num_elts_per_sf=16,
-        )
-        gemm2_scales_fp4_shuffled.append(
-            nvfp4_block_scale_interleave(
-                gemm2_scales_linear_fp4[i]
-                .view(torch.uint8)[
-                    permute_sf_indices.to(gemm2_scales_linear_fp4.device)
-                ]
-                .contiguous()
-            )
-        )
-
-    # Stack weights for all experts
-    gemm1_weights_fp4_shuffled = torch.stack(gemm1_weights_fp4_shuffled)
-    gemm1_scales_fp4_shuffled = (
-        torch.stack(gemm1_scales_fp4_shuffled)
-        .view(torch.float8_e4m3fn)
-        .reshape(num_experts, 2 * intermediate_size, hidden_size // 16)
+    gemm1_weight_indices = _maybe_get_cached_w3_w1_permute_indices(
+        permute_indices_cache,
+        gemm1_weights_fp4[0].view(torch.uint8),
+        epilogue_tile_m,
+        is_gated_act_gemm=is_gated_activation,
+    )
+    gemm1_scale_indices = _maybe_get_cached_w3_w1_permute_indices(
+        permute_indices_cache,
+        gemm1_scales_linear_fp4[0].view(torch.uint8),
+        epilogue_tile_m,
+        num_elts_per_sf=16,
+        is_gated_act_gemm=is_gated_activation,
+    )
+    gemm2_weight_indices = get_w2_permute_indices_with_cache(
+        permute_indices_cache,
+        gemm2_weights_fp4[0].view(torch.uint8),
+        epilogue_tile_m,
+    )
+    gemm2_scale_indices = get_w2_permute_indices_with_cache(
+        permute_indices_cache,
+        gemm2_scales_linear_fp4[0].view(torch.uint8),
+        epilogue_tile_m,
+        num_elts_per_sf=16,
     )
 
-    gemm2_weights_fp4_shuffled = torch.stack(gemm2_weights_fp4_shuffled)
-    gemm2_scales_fp4_shuffled = (
-        torch.stack(gemm2_scales_fp4_shuffled)
-        .view(torch.float8_e4m3fn)
-        .reshape(num_experts, hidden_size, intermediate_size // 16)
+    gemm1_weights_fp4_shuffled = torch.empty_like(gemm1_weights_fp4, dtype=torch.uint8)
+    gemm1_scales_fp4_shuffled = torch.empty_like(gemm1_scales_linear_fp4)
+    gemm2_weights_fp4_shuffled = torch.empty_like(gemm2_weights_fp4, dtype=torch.uint8)
+    gemm2_scales_fp4_shuffled = torch.empty_like(gemm2_scales_linear_fp4)
+    gemm1_scale_scratch = torch.empty_like(
+        gemm1_scales_linear_fp4[0], dtype=torch.uint8
     )
+    gemm2_scale_scratch = torch.empty_like(
+        gemm2_scales_linear_fp4[0], dtype=torch.uint8
+    )
+
+    for expert_id in range(num_experts):
+        torch.index_select(
+            gemm1_weights_fp4[expert_id].view(torch.uint8),
+            0,
+            gemm1_weight_indices,
+            out=gemm1_weights_fp4_shuffled[expert_id],
+        )
+        torch.index_select(
+            gemm1_scales_linear_fp4[expert_id].view(torch.uint8),
+            0,
+            gemm1_scale_indices,
+            out=gemm1_scale_scratch,
+        )
+        gemm1_scales_fp4_shuffled[expert_id].view(torch.uint8).reshape(-1).copy_(
+            nvfp4_block_scale_interleave(gemm1_scale_scratch)
+        )
+
+        torch.index_select(
+            gemm2_weights_fp4[expert_id].view(torch.uint8),
+            0,
+            gemm2_weight_indices,
+            out=gemm2_weights_fp4_shuffled[expert_id],
+        )
+        torch.index_select(
+            gemm2_scales_linear_fp4[expert_id].view(torch.uint8),
+            0,
+            gemm2_scale_indices,
+            out=gemm2_scale_scratch,
+        )
+        gemm2_scales_fp4_shuffled[expert_id].view(torch.uint8).reshape(-1).copy_(
+            nvfp4_block_scale_interleave(gemm2_scale_scratch)
+        )
+
     return (
         gemm1_weights_fp4_shuffled,
         gemm1_scales_fp4_shuffled,
@@ -270,193 +441,9 @@ def prepare_static_weights_for_trtllm_fp4_moe(
     )
 
 
-def flashinfer_trtllm_fp4_moe(
-    layer: torch.nn.Module,
-    x: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
-    router_logits: torch.Tensor,
-    top_k: int,
-    activation: str,
-    global_num_experts: int,
-    num_expert_group: int | None,
-    topk_group: int | None,
-    custom_routing_function: object | None,
-    e_score_correction_bias: torch.Tensor | None,
-) -> torch.Tensor:
-    """
-    Apply FlashInfer TensorRT-LLM FP4 MoE kernel.
-
-    Args:
-        layer: The MoE layer with weights and scales
-        x: Input tensor
-        router_logits: Router logits for expert selection
-        top_k: Number of experts to select per token
-        activation: Activation function to use
-        global_num_experts: Total number of experts across all ranks
-        num_expert_group: Number of expert groups (for grouped routing)
-        topk_group: Top-k within each group
-        custom_routing_function: Custom routing function (e.g., Llama4)
-        e_score_correction_bias: Optional routing bias correction
-
-    Returns:
-        Output tensor from the MoE layer
-    """
-    import flashinfer
-
-    from vllm.model_executor.models.llama4 import Llama4MoE
-
-    # https://github.com/flashinfer-ai/flashinfer/blob/f0277fd1bff90e309e5c19cab36c5dae056d685d/flashinfer/fused_moe/core.py#L2404
-    assert activation == "silu", (
-        "Only SiLU activation is supported for FlashInfer TRTLLM FP4 MoE. "
-        f"{activation} found instead."
-    )
-
-    # Quantize input to FP4
-    if isinstance(x, tuple):
-        hidden_states_fp4, hidden_states_scale_linear_fp4 = x
-    else:
-        # hidden_states is the already quantized
-        (hidden_states_fp4, hidden_states_scale_linear_fp4) = ops.scaled_fp4_quant(
-            x, layer.a1_gscale, is_sf_swizzled_layout=False
-        )
-
-    # Determine routing method type
-    use_llama4_routing = custom_routing_function is Llama4MoE.custom_routing_function
-    routing_method_type = layer.routing_method_type
-    if use_llama4_routing:
-        routing_method_type = flashinfer.RoutingMethodType.Llama4
-
-    # Prepare routing bias
-    routing_bias = e_score_correction_bias
-    if routing_bias is not None:
-        routing_bias = routing_bias.to(torch.bfloat16)
-
-    router_logits = (
-        router_logits.to(torch.float32)
-        if routing_method_type == RoutingMethodType.DeepSeekV3
-        else router_logits
-    )
-
-    # Call TRT-LLM FP4 block-scale MoE kernel
-    out = flashinfer.fused_moe.trtllm_fp4_block_scale_moe(
-        routing_logits=router_logits,
-        routing_bias=routing_bias,
-        hidden_states=hidden_states_fp4,
-        hidden_states_scale=hidden_states_scale_linear_fp4.view(
-            torch.float8_e4m3fn
-        ).flatten(),
-        gemm1_weights=layer.w13_weight.data,
-        gemm1_weights_scale=layer.w13_weight_scale.data.view(torch.float8_e4m3fn),
-        gemm1_bias=None,
-        gemm1_alpha=None,
-        gemm1_beta=None,
-        gemm1_clamp_limit=None,
-        gemm2_weights=layer.w2_weight.data,
-        gemm2_weights_scale=layer.w2_weight_scale.data.view(torch.float8_e4m3fn),
-        gemm2_bias=None,
-        output1_scale_scalar=layer.g1_scale_c.data,
-        output1_scale_gate_scalar=layer.g1_alphas.data,
-        output2_scale_scalar=layer.g2_alphas.data,
-        num_experts=global_num_experts,
-        top_k=top_k,
-        n_group=num_expert_group if num_expert_group is not None else 0,
-        topk_group=topk_group if topk_group is not None else 0,
-        intermediate_size=layer.intermediate_size_per_partition,
-        local_expert_offset=layer.ep_rank * layer.local_num_experts,
-        local_num_experts=layer.local_num_experts,
-        routed_scaling_factor=None,
-        routing_method_type=routing_method_type,
-        do_finalize=True,
-    )[0]
-
-    return out
-
-
-def flashinfer_trtllm_fp4_routed_moe(
-    layer: torch.nn.Module,
-    x: torch.Tensor,
-    topk_ids: torch.Tensor,
-    topk_weights: torch.Tensor,
-    top_k: int,
-    activation: str,
-    global_num_experts: int,
-) -> torch.Tensor:
-    """
-    Apply FlashInfer TensorRT-LLM FP4 MoE kernel. Uses packed
-    input top k expert indices and scores rather than computing
-    top k expert indices from scores.
-
-    Args:
-        layer: The MoE layer with weights and scales
-        x: Input tensor
-        topk_ids: Ids of selected experts
-        top_k: Number of experts to select per token
-        activation: Activation function to use
-        global_num_experts: Total number of experts across all ranks
-
-    Returns:
-        Output tensor from the MoE layer
-    """
-    import flashinfer
-
-    # https://github.com/flashinfer-ai/flashinfer/blob/f0277fd1bff90e309e5c19cab36c5dae056d685d/flashinfer/fused_moe/core.py#L2535
-    assert activation == "silu", (
-        "Only SiLU activation is supported for FlashInfer TRTLLM FP4 Routed MoE. "
-        f"{activation} found instead."
-    )
-
-    # Pack top k ids and expert weights into a single int32 tensor, as
-    # required by TRT-LLM
-    packed_tensor = (topk_ids.to(torch.int32) << 16) | topk_weights.to(
-        torch.bfloat16
-    ).view(torch.int16)
-
-    if isinstance(x, tuple):
-        # Hidden_states is the already quantized
-        hidden_states_fp4, hidden_states_scale_linear_fp4 = x
-    else:
-        # Quantize input to FP4
-        (hidden_states_fp4, hidden_states_scale_linear_fp4) = ops.scaled_fp4_quant(
-            x, layer.a1_gscale, is_sf_swizzled_layout=False
-        )
-
-    # Call TRT-LLM FP4 block-scale MoE kernel
-    out = flashinfer.fused_moe.trtllm_fp4_block_scale_routed_moe(
-        topk_ids=packed_tensor,
-        routing_bias=None,
-        hidden_states=hidden_states_fp4,
-        hidden_states_scale=hidden_states_scale_linear_fp4.view(
-            torch.float8_e4m3fn
-        ).flatten(),
-        gemm1_weights=layer.w13_weight.data,
-        gemm1_weights_scale=layer.w13_weight_scale.data.view(torch.float8_e4m3fn),
-        gemm1_bias=None,
-        gemm1_alpha=None,
-        gemm1_beta=None,
-        gemm1_clamp_limit=None,
-        gemm2_weights=layer.w2_weight.data,
-        gemm2_weights_scale=layer.w2_weight_scale.data.view(torch.float8_e4m3fn),
-        gemm2_bias=None,
-        output1_scale_scalar=layer.g1_scale_c.data,
-        output1_scale_gate_scalar=layer.g1_alphas.data,
-        output2_scale_scalar=layer.g2_alphas.data,
-        num_experts=global_num_experts,
-        top_k=top_k,
-        n_group=0,
-        topk_group=0,
-        intermediate_size=layer.intermediate_size_per_partition,
-        local_expert_offset=layer.ep_rank * layer.local_num_experts,
-        local_num_experts=layer.local_num_experts,
-        routed_scaling_factor=None,
-        routing_method_type=1,
-        do_finalize=True,
-    )[0]
-
-    return out
-
-
 def prepare_nvfp4_moe_layer_for_fi_or_cutlass(
     backend: "NvFp4MoeBackend",
-    layer: torch.nn.Module,
+    layer: "RoutedExperts",
     w13: torch.Tensor,
     w13_scale: torch.Tensor,
     w13_scale_2: torch.Tensor,
@@ -466,6 +453,7 @@ def prepare_nvfp4_moe_layer_for_fi_or_cutlass(
     w2_scale_2: torch.Tensor,
     a2_scale: torch.Tensor,
     is_act_and_mul: bool,
+    trtllm_hidden_alignment: int = 256,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -486,42 +474,75 @@ def prepare_nvfp4_moe_layer_for_fi_or_cutlass(
         NvFp4MoeBackend.VLLM_CUTLASS,
         NvFp4MoeBackend.FLASHINFER_CUTLASS,
         NvFp4MoeBackend.FLASHINFER_TRTLLM,
-        NvFp4MoeBackend.FLASHINFER_CUTEDSL,
+        NvFp4MoeBackend.FLASHINFER_CUTEDSL_BATCHED,
+        NvFp4MoeBackend.FLASHINFER_B12X,
     ]
 
     # Reorder [w1, w3] to [w3, w1] for FI NVFP4 MoE kernels.
-    if is_act_and_mul and backend in [
-        NvFp4MoeBackend.FLASHINFER_CUTLASS,
-        NvFp4MoeBackend.FLASHINFER_TRTLLM,
-    ]:
+    is_gated = layer.activation.is_gated
+    if (
+        is_gated
+        and is_act_and_mul
+        and backend
+        in [
+            NvFp4MoeBackend.FLASHINFER_CUTLASS,
+            NvFp4MoeBackend.FLASHINFER_TRTLLM,
+            NvFp4MoeBackend.FLASHINFER_B12X,
+        ]
+    ):
         w13, w13_scale = reorder_w1w3_to_w3w1(w13, w13_scale)
 
     # For some FI kernels, the input scales are shared by all experts.
     if is_global_sf_supported_for_nvfp4_backend(backend):
         num_experts = w13.shape[0]
-        a13_scale = a13_scale.max().to(torch.float32).expand(num_experts)
-        a2_scale = a2_scale.max().to(torch.float32).expand(num_experts)
+        enable_eplb = layer.moe_config.moe_parallel_config.enable_eplb
+        a13_scale = amax_for_moe_activation_quant(a13_scale, enable_eplb).repeat(
+            num_experts
+        )
+        a2_scale = amax_for_moe_activation_quant(a2_scale, enable_eplb).repeat(
+            num_experts
+        )
     else:
         a13_scale = a13_scale.max(dim=1).values.to(torch.float32)
 
     # Shuffle weights and scales for FI TRTLLM NVFP4 MoE kernels.
     if backend == NvFp4MoeBackend.FLASHINFER_TRTLLM:
+        w13, w13_scale, w2, w2_scale, padded_hidden = align_fp4_moe_hidden_dim_for_fi(
+            w13,
+            w13_scale,
+            w2,
+            w2_scale,
+            min_alignment=trtllm_hidden_alignment,
+        )
+        if layer.moe_config.hidden_dim_unpadded is None:
+            layer.moe_config.hidden_dim_unpadded = layer.moe_config.hidden_dim
+        layer.moe_config.hidden_dim = padded_hidden
+
+        # Align weights for FI NVFP4 MoE kernels.
+        # FlashInfer's TRT-LLM block-scale shuffle asserts the gate/up row dim
+        # (= up_mult * padded_intermediate, up_mult=2 when gated) is a multiple of
+        # 128. So gated needs padded_intermediate % 64 (2*64=128); the old value 16
+        # left 2*intermediate a multiple of only 32, so an NVFP4 MoE whose rank-local
+        # intermediate is not 128-aligned at TP>1 (e.g. Gemma-4-26B-A4B at tp4) hit
+        # `assert M % 128 == 0`. Padded rows are zero -> outputs unchanged.
+        min_alignment = 64 if is_gated else 128
+        w13, w13_scale, w2, w2_scale, padded_intermediate = (
+            align_fp4_moe_weights_for_fi(
+                w13, w13_scale, w2, w2_scale, is_act_and_mul, min_alignment
+            )
+        )
+        layer.moe_config.intermediate_size_per_partition = padded_intermediate
+
         w13, w13_scale, w2, w2_scale = prepare_static_weights_for_trtllm_fp4_moe(
             w13,
             w2,
             w13_scale,
             w2_scale,
-            w2.size(-2),  # hidden_size
-            w13.size(-2) // 2,  # intermediate_size
-            w13.size(0),  # num_experts
+            hidden_size=w2.size(-2),
+            intermediate_size=w13.size(-2) // 2 if is_gated else w13.size(-2),
+            num_experts=w13.size(0),
+            is_gated_activation=is_gated,
         )
-
-        # We do not need to make this a parameter, because
-        # it is not used during the weight (re)-loading process.
-        layer.g1_scale_c = a13_scale * w13_scale_2 / a2_scale
-        layer.a1_gscale = 1.0 / a13_scale
-        layer.g1_alphas = a13_scale * w13_scale_2
-        layer.g2_alphas = a2_scale * w2_scale_2
     else:
         # Swizzle the block scales for other FI NVFP4 MoE kernels.
         w13_scale = swizzle_blockscale(w13_scale)

@@ -11,16 +11,31 @@ import pytest
 import torch
 
 from tests.kernels.moe.utils import make_dummy_moe_config
+from vllm.model_executor.layers.fused_moe.activation import (
+    ApplyMoEActivationConfig,
+    MoEActivation,
+    apply_moe_activation,
+    apply_moe_activation_supported,
+)
 from vllm.model_executor.layers.fused_moe.config import (
     FUSED_MOE_UNQUANTIZED_CONFIG,
 )
-from vllm.model_executor.layers.fused_moe.fused_moe import TritonExperts
-from vllm.model_executor.layers.fused_moe.utils import (
-    GELU_NO_MUL,
-    RELU2_NO_MUL,
-    SILU_NO_MUL,
-)
+from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
 from vllm.platforms import current_platform
+
+DEVICE = current_platform.device_type
+
+pytestmark = [
+    pytest.mark.skipif(
+        not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+        reason="Triton MoE kernels require a CUDA-alike or XPU device.",
+    ),
+    pytest.mark.skipif(
+        current_platform.is_cuda_alike()
+        and not current_platform.has_device_capability(80),
+        reason="Triton MoE kernels require compute capability >= 8.0 on CUDA/ROCm.",
+    ),
+]
 
 # Test parameters
 M_SIZES = [1, 16, 64]
@@ -28,7 +43,56 @@ N_SIZES = [128, 256]
 K_SIZES = [64, 128]
 TOPK_VALUES = [1, 2]
 NUM_EXPERTS = 8
-NO_MUL_ACTIVATIONS = [SILU_NO_MUL, GELU_NO_MUL, RELU2_NO_MUL]
+NO_MUL_ACTIVATIONS = [
+    MoEActivation.SILU_NO_MUL,
+    MoEActivation.GELU_NO_MUL,
+    MoEActivation.RELU2_NO_MUL,
+]
+
+
+def test_apply_moe_activation_supported_contract():
+    supported = {
+        activation
+        for activation in MoEActivation
+        if apply_moe_activation_supported(activation)
+    }
+
+    assert supported == set(MoEActivation) - {MoEActivation.RELU2}
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Requires CUDA or ROCm"
+)
+@pytest.mark.parametrize(
+    "activation",
+    [
+        activation
+        for activation in MoEActivation
+        if apply_moe_activation_supported(activation)
+    ],
+)
+@torch.inference_mode()
+def test_supported_apply_moe_activation_executes(activation: MoEActivation):
+    output_width = 64
+    input_width = output_width * 2 if activation.is_gated else output_width
+    input = torch.randn(2, input_width, device="cuda", dtype=torch.bfloat16)
+    output = torch.empty(2, output_width, device="cuda", dtype=torch.bfloat16)
+    activation_config = ApplyMoEActivationConfig()
+    if activation == MoEActivation.SITU:
+        activation_config = ApplyMoEActivationConfig(activation_situ_beta=1.0)
+    elif activation == MoEActivation.SWIGLUOAI_UNINTERLEAVE:
+        activation_config = ApplyMoEActivationConfig(clamp_limit=7.0)
+
+    apply_moe_activation(activation, output, input, activation_config=activation_config)
+
+    assert torch.isfinite(output).all()
+
+
+@pytest.mark.parametrize("activation", list(MoEActivation))
+def test_triton_activation_metadata_tracks_shared_apply(activation: MoEActivation):
+    assert TritonExperts._supports_activation(
+        activation
+    ) == apply_moe_activation_supported(activation)
 
 
 def make_test_tensors(
@@ -38,7 +102,7 @@ def make_test_tensors(
     num_experts: int,
     topk: int,
     dtype: torch.dtype = torch.bfloat16,
-    device: str = "cuda",
+    device: str = DEVICE,
 ):
     """Create test tensors for MoE with non-gated activation.
 
@@ -58,10 +122,6 @@ def make_test_tensors(
     return hidden_states, w1, w2, topk_weights, topk_ids
 
 
-@pytest.mark.skipif(
-    not current_platform.has_device_capability(80),
-    reason="Requires compute capability >= 8.0",
-)
 @pytest.mark.parametrize("m", M_SIZES)
 @pytest.mark.parametrize("n", N_SIZES)
 @pytest.mark.parametrize("k", K_SIZES)
@@ -73,7 +133,7 @@ def test_triton_experts_no_mul_activation(
     n: int,
     k: int,
     topk: int,
-    activation: str,
+    activation: MoEActivation,
 ):
     hidden_states, w1, w2, topk_weights, topk_ids = make_test_tensors(
         m, n, k, NUM_EXPERTS, topk
@@ -144,14 +204,10 @@ def test_triton_experts_no_mul_activation(
     assert output.abs().sum() > 0, "Output is all zeros"
 
 
-@pytest.mark.skipif(
-    not current_platform.has_device_capability(80),
-    reason="Requires compute capability >= 8.0",
-)
 @torch.inference_mode()
 def test_workspace_shapes_no_mul_vs_gated():
     """Test that workspace shapes differ correctly between gated and non-gated."""
-    from vllm.model_executor.layers.fused_moe.fused_moe import TritonExperts
+    from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
 
     M, N, K, topk = 64, 256, 128, 2
 
@@ -161,11 +217,11 @@ def test_workspace_shapes_no_mul_vs_gated():
     )
 
     ws1_no_mul, _, out_no_mul = experts.workspace_shapes(
-        M, N, K, topk, 8, 8, None, SILU_NO_MUL
+        M, N, K, topk, 8, 8, None, MoEActivation.SILU_NO_MUL
     )
 
     ws1_gated, _, out_gated = experts.workspace_shapes(
-        M, N, K, topk, 8, 8, None, "silu"
+        M, N, K, topk, 8, 8, None, MoEActivation.SILU
     )
 
     # For no_mul: activation_out_dim = N
@@ -185,14 +241,10 @@ def test_workspace_shapes_no_mul_vs_gated():
     assert out_no_mul == out_gated == (M, K)
 
 
-@pytest.mark.skipif(
-    not current_platform.has_device_capability(80),
-    reason="Requires compute capability >= 8.0",
-)
 @torch.inference_mode()
 def test_adjust_n_for_activation():
     """Test the adjust_N_for_activation method."""
-    from vllm.model_executor.layers.fused_moe.fused_moe import TritonExperts
+    from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
 
     experts = TritonExperts(
         moe_config=make_dummy_moe_config(),
@@ -202,10 +254,10 @@ def test_adjust_n_for_activation():
     N = 256
 
     # Gated activations should return N // 2
-    assert experts.adjust_N_for_activation(N, "silu") == N // 2
-    assert experts.adjust_N_for_activation(N, "gelu") == N // 2
+    assert experts.adjust_N_for_activation(N, MoEActivation.SILU) == N // 2
+    assert experts.adjust_N_for_activation(N, MoEActivation.GELU) == N // 2
 
     # Non-gated activations should return N
-    assert experts.adjust_N_for_activation(N, SILU_NO_MUL) == N
-    assert experts.adjust_N_for_activation(N, GELU_NO_MUL) == N
-    assert experts.adjust_N_for_activation(N, RELU2_NO_MUL) == N
+    assert experts.adjust_N_for_activation(N, MoEActivation.SILU_NO_MUL) == N
+    assert experts.adjust_N_for_activation(N, MoEActivation.GELU_NO_MUL) == N
+    assert experts.adjust_N_for_activation(N, MoEActivation.RELU2_NO_MUL) == N

@@ -7,6 +7,7 @@ from concurrent.futures.process import ProcessPoolExecutor
 from functools import cache
 from typing import Any
 
+import regex as re
 import torch
 
 
@@ -22,11 +23,6 @@ def xpu_is_initialized() -> bool:
     if not torch.xpu._is_compiled():
         return False
     return torch.xpu.is_initialized()
-
-
-def get_cu_count(device_id: int = 0) -> int:
-    """Returns the total number of compute units (CU) on single GPU."""
-    return torch.cuda.get_device_properties(device_id).multi_processor_count
 
 
 def cuda_get_device_properties(
@@ -54,6 +50,29 @@ def is_pin_memory_available() -> bool:
 @cache
 def is_uva_available() -> bool:
     """Check if Unified Virtual Addressing (UVA) is available."""
-    # UVA requires pinned memory.
-    # TODO: Add more requirements for UVA if needed.
-    return is_pin_memory_available()
+    from vllm.platforms import current_platform
+
+    if current_platform.is_cpu():
+        return True
+    # UVA requires pinned memory. Under NVIDIA Confidential Computing the
+    # device-side view of pinned host memory is not coherent (the GPU reads a
+    # stale snapshot), so treat UVA as unavailable and fall back to explicit
+    # copies (see vllm.v1.conf_compute_utils).
+    return is_pin_memory_available() and not current_platform.is_confidential_compute()
+
+
+@cache
+def num_compute_units(device_id: int = 0) -> int:
+    """Get the number of compute units of the current device."""
+    from vllm.platforms import current_platform
+
+    return current_platform.num_compute_units(device_id)
+
+
+@cache
+def get_device_name_as_file_name(device_id: int = 0) -> str:
+    from vllm.platforms import current_platform
+
+    name = current_platform.get_device_name(device_id)
+    name = re.sub(r"[\s/]+", "_", name)
+    return name

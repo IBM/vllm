@@ -1,19 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from copy import deepcopy
-from math import lcm
+import json
 from typing import TYPE_CHECKING
 
 from vllm.logger import init_logger
-from vllm.model_executor.models import ModelRegistry
 from vllm.platforms import current_platform
-from vllm.utils.math_utils import cdiv, round_up
-from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
-from vllm.v1.attention.backends.registry import AttentionBackendEnum
-from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec, MLAAttentionSpec
+from vllm.utils.math_utils import round_up
 
 if TYPE_CHECKING:
-    from vllm.config import ModelConfig, VllmConfig
+    from transformers import PreTrainedConfig
+
+    from vllm.config import CacheConfig, ModelConfig, VllmConfig
+    from vllm.config.cache import MambaDType
+
 
 logger = init_logger(__name__)
 
@@ -28,11 +27,859 @@ class VerifyAndUpdateConfig:
         return
 
 
+class AliceAIForCausalLMConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        hf_config = model_config.hf_config
+        if getattr(hf_config, "kda_allow_negative_eigenvalues", None) is not False:
+            raise NotImplementedError(
+                "AliceAI requires kda_allow_negative_eigenvalues=false"
+            )
+        if getattr(hf_config, "router_score_function", None) != "sigmoid":
+            raise ValueError("AliceAI requires router_score_function='sigmoid'")
+        if getattr(hf_config, "router_bias_correction", None) is not True:
+            raise ValueError("AliceAI requires router_bias_correction=true")
+        mtp_layers = getattr(hf_config, "mtp_num_hidden_layers", 0)
+        if mtp_layers:
+            logger.warning(
+                "AliceAI checkpoint declares %s MTP layer(s), but this "
+                "implementation ignores the MTP configuration and weights; "
+                "MTP speculative decoding is unavailable.",
+                mtp_layers,
+            )
+
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        if vllm_config.parallel_config.pipeline_parallel_size != 1:
+            raise NotImplementedError(
+                "AliceAI does not support pipeline parallelism; "
+                "pipeline_parallel_size=1 is required"
+            )
+
+        speculative_config = vllm_config.speculative_config
+        if speculative_config is not None and speculative_config.uses_aux_hidden_states:
+            raise NotImplementedError(
+                "AliceAI does not support speculative method "
+                f"{speculative_config.method!r} because it requires auxiliary "
+                "hidden states"
+            )
+
+
+def _set_deepseek_indexer_logits_dtype(vllm_config: "VllmConfig") -> None:
+    """Default DeepSeek indexer logits to BF16 where the MQA logits kernels
+    also reduce in BF16 (SM100) and to FP32 elsewhere."""
+    from vllm.utils.deep_gemm import mqa_logits_use_mx_scales
+
+    attention_config = vllm_config.attention_config
+    attention_config.indexer_logits_dtype = (
+        attention_config.resolve_indexer_logits_dtype(
+            "bfloat16" if mqa_logits_use_mx_scales() else "float32"
+        )
+    )
+
+
+class DeepseekV32ForCausalLM(VerifyAndUpdateConfig):
+    @classmethod
+    def verify_and_update_config(cls, vllm_config: "VllmConfig") -> None:
+        hf_config = vllm_config.model_config.hf_config
+
+        # Mirror the check in vllm/model_executor/models/deepseek_v2.py
+        is_v32 = hasattr(hf_config, "index_topk")
+        assert is_v32
+
+        cache_config = vllm_config.cache_config
+        if cache_config.cache_dtype == "bfloat16":
+            cache_config.cache_dtype = "auto"
+            logger.info("Using bfloat16 kv-cache for DeepSeekV3.2")
+
+        _set_deepseek_indexer_logits_dtype(vllm_config)
+
+
+class MiniMaxM3SparseConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        from vllm.v1.kv_cache_interface import get_kv_quant_mode
+
+        if not get_kv_quant_mode(vllm_config.cache_config.cache_dtype).is_nvfp4:
+            return
+        # The NVFP4 KV attention kernels (MSA's CUTLASS Q8KV4 prefill) need 16
+        # query heads per KV head on each rank; fail before the workers start.
+        text_config = vllm_config.model_config.hf_text_config
+        tp_size = vllm_config.parallel_config.tensor_parallel_size
+        num_heads = text_config.num_attention_heads // tp_size
+        num_kv_heads = max(1, text_config.num_key_value_heads // tp_size)
+        if num_heads != 16 * num_kv_heads:
+            raise ValueError(
+                "MiniMax-M3 does not support an NVFP4 KV cache with "
+                f"tensor_parallel_size={tp_size} yet: each rank holds {num_heads} "
+                f"query heads over {num_kv_heads} KV head(s), and the NVFP4 "
+                "attention kernels need 16 per KV head. Use a smaller "
+                "tensor_parallel_size (with data/expert parallelism) or another "
+                "kv_cache_dtype."
+            )
+
+
+class MistralLarge4ForCausalLM(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        # KV-sharing layers have no latent KV of their own for the new tokens,
+        # so they cannot use the dense MHA prefill path; run all tokens through
+        # sparse MQA.
+        vllm_config.attention_config.sparse_mla_force_mqa = True
+
+        # The direct A2A combine beats all-gather + reduce-scatter; PCP+DCP
+        # only supports the latter.
+        parallel_config = vllm_config.parallel_config
+        if parallel_config.prefill_context_parallel_size == 1:
+            parallel_config.set_dcp_defaults(comm_backend="a2a")
+
+        # The checkpoint declares the latent KV cache precision; an explicit
+        # `--kv-cache-dtype bfloat16` opts out of FP8.
+        cache_config = vllm_config.cache_config
+        text_config = vllm_config.model_config.hf_text_config
+        if cache_config.cache_dtype == "auto" and getattr(
+            text_config, "fp8_kv_cache", False
+        ):
+            if current_platform.is_rocm():
+                # ROCm sparse MLA has no fp8_ds_mla layout; honor the flag
+                # with the plain e4m3 latent cache of the AITER sparse kernel.
+                cache_config.cache_dtype = "fp8"
+                logger.info("Using fp8 kv-cache for Mistral Large 4 on ROCm")
+            else:
+                cache_config.cache_dtype = "fp8_ds_mla"
+                logger.info("Using fp8_ds_mla kv-cache for Mistral Large 4")
+        elif cache_config.cache_dtype == "bfloat16":
+            cache_config.cache_dtype = "auto"
+
+
+class PixtralForConditionalGenerationConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        text_config = vllm_config.model_config.hf_text_config
+        if getattr(text_config, "model_type", None) == "mistral_large_4":
+            MistralLarge4ForCausalLM.verify_and_update_config(vllm_config)
+
+
+class GlmMoeDsaForCausalLM(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        from vllm.platforms import current_platform
+
+        cache_config = vllm_config.cache_config
+        if (
+            cache_config.cache_dtype == "auto"
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability_family(100)
+        ):
+            cache_config.cache_dtype = "fp8_e4m3"
+            logger.info_once("Using fp8 kv-cache for GlmMoeDsaForCausalLM on SM10x")
+
+        # For Glm-Moe-DSA, qrep + a2a is better than the default all-gather + ag-rs
+        # in most cases.
+        vllm_config.parallel_config.set_dcp_defaults(
+            comm_backend="a2a", q_replicate=True
+        )
+
+
+class Glm5NextModelConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        from vllm.platforms import current_platform
+
+        cache_config = vllm_config.cache_config
+        if (
+            cache_config.cache_dtype != "auto"
+            or not current_platform.is_cuda()
+            or not current_platform.is_device_capability_family(100)
+            or getattr(vllm_config.model_config.hf_text_config, "index_topk", None)
+            is None
+        ):
+            return
+
+        cache_config.cache_dtype = "fp8"
+        logger.info_once("Using fp8 KV cache for GLM-5.3-Flash")
+        spec_config = vllm_config.speculative_config
+        if (
+            spec_config is not None
+            and spec_config.method not in ("mtp", "dspark")
+            and spec_config.kv_cache_dtype is None
+        ):
+            spec_config.kv_cache_dtype = "auto"
+
+
+class Ernie4_5_VLMoeForConditionalGenerationConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        # Ernie4.5-VL conditionally executes text/vision MoE branches, so
+        # fast_moe_cold_start can silently produce incorrect execution order.
+        vllm_config.compilation_config.fast_moe_cold_start = False
+
+
 class Gemma3TextModelConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
         hf_config = model_config.hf_config
         hf_config.is_causal = not hf_config.use_bidirectional_attention
+
+
+class MuseGlimmerAttentionConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        from vllm.platforms import current_platform
+
+        if not current_platform.is_rocm():
+            return
+
+        from vllm._aiter_ops import rocm_aiter_ops
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        attention_config = vllm_config.attention_config
+        if (
+            rocm_aiter_ops.is_mha_enabled()
+            and attention_config.backend is None
+            and not attention_config.backend_per_kind
+        ):
+            attention_config.backend = AttentionBackendEnum.ROCM_AITER_FA
+
+        if rocm_aiter_ops.is_enabled() and (
+            attention_config.backend == AttentionBackendEnum.ROCM_AITER_FA
+            or AttentionBackendEnum.ROCM_AITER_FA
+            in attention_config.backend_per_kind.values()
+        ):
+            # Keep QK norm, RoPE and the KV write in one Inductor graph.
+            compilation_config = vllm_config.compilation_config
+            compilation_config.use_inductor_graph_partition = True
+            if (
+                "-rotary_embedding" not in compilation_config.custom_ops
+                and "+rotary_embedding" not in compilation_config.custom_ops
+            ):
+                compilation_config.custom_ops.append("+rotary_embedding")
+
+
+class UnlimitedOCRForCausalLMConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        """Configure Unlimited-OCR attention backends for R-SWA and vision.
+
+        Backend selection — controlled by the standard ``--attention-config``
+        CLI argument (priority order):
+
+          1. ``--attention-config '{"backend": "FLASH_ATTN"}'``
+             → FA4 + rswa_mask_mod.  Exact token-level R-SWA.
+               ``flash_attn_version`` is forced to 4 if not already set (R-SWA
+               mask_mod requires FA4; FA3 cannot express it).  Raises if FA4 is
+               not available on this device.
+
+          2. ``--attention-config '{"backend": "FLEX_ATTENTION"}'``
+             → FlexAttention R-SWA via Triton block mask.
+
+          3. ``--attention-config '{"backend": "TRITON_ATTN"}'``
+             → Triton unified attention with an R-SWA decode mask.
+
+          4. ``--attention-config '{"backend": "auto"}'`` (or omitted)
+             → Auto-detect: FA4 if available (H20/H100 SM90), else TritonAttention.
+
+        Regardless of backend, prefix caching is disabled for this model: R-SWA
+        decode-phase KV is not a pure causal function of the prefix (so decode
+        blocks are not reusable), and single-turn image-led OCR prompts rarely
+        hit the prefix cache.
+
+        Example — force FlexAttention even on a machine with FA4::
+
+            vllm serve baidu/Unlimited-OCR \\
+                --attention-config '{"backend": "FLEX_ATTENTION"}'
+        """
+        from vllm.v1.attention.backends.fa_utils import is_fa_version_supported
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        if getattr(vllm_config.model_config.hf_text_config, "unlimited_ocr2", False):
+            UnlimitedOCRForCausalLMConfig._configure_v2(vllm_config)
+            return
+
+        attn_config = vllm_config.attention_config
+        fa4_available = is_fa_version_supported(4)
+
+        # ── step 1: resolve backend ─────────────────────────────────────────
+        # None means the user did not explicitly specify a backend; auto-select.
+        if attn_config.backend is None:
+            attn_config.backend = (
+                AttentionBackendEnum.FLASH_ATTN
+                if fa4_available
+                else AttentionBackendEnum.TRITON_ATTN
+            )
+            logger.info(
+                "Unlimited-OCR: auto-selected attention backend=%s (fa4_available=%s).",
+                attn_config.backend.value,
+                fa4_available,
+            )
+
+        # ── step 2: configure the chosen backend ────────────────────────────
+        if attn_config.backend == AttentionBackendEnum.FLASH_ATTN:
+            if not fa4_available:
+                raise RuntimeError(
+                    "Unlimited-OCR: --attention-config backend=FLASH_ATTN "
+                    "requires FA4 (rswa_mask_mod), but FA4 is not available on "
+                    "this device/installation. Use backend=TRITON_ATTN or "
+                    "FLEX_ATTENTION, or upgrade vllm-flash-attn."
+                )
+            # On SM90 (H20), the default FA version is FA3 regardless of FA4
+            # availability (FA4 is only auto-upgraded when head_size > 256).
+            # The R-SWA mask_mod requires FA4, so force the version globally.
+            if attn_config.flash_attn_version is None:
+                attn_config.flash_attn_version = 4
+            elif attn_config.flash_attn_version < 4:
+                logger.warning(
+                    "Unlimited-OCR: flash_attn_version=%d cannot express the "
+                    "R-SWA mask_mod; upgrading to 4.",
+                    attn_config.flash_attn_version,
+                )
+                attn_config.flash_attn_version = 4
+            logger.info(
+                "Unlimited-OCR: FlashAttention FA%d + rswa_mask_mod — exact R-SWA.",
+                attn_config.flash_attn_version,
+            )
+
+        elif attn_config.backend == AttentionBackendEnum.TRITON_ATTN:
+            logger.info(
+                "Unlimited-OCR: TritonAttention — R-SWA via unified attention mask."
+            )
+
+        elif attn_config.backend == AttentionBackendEnum.FLEX_ATTENTION:
+            logger.info(
+                "Unlimited-OCR: FlexAttention — R-SWA via Triton block mask%s.",
+                ""
+                if not fa4_available
+                else (
+                    " (FA4 available but not used; pass backend=FLASH_ATTN to upgrade)"
+                ),
+            )
+
+        else:
+            raise ValueError(
+                f"Unlimited-OCR: unsupported attention backend "
+                f"{attn_config.backend!r} for R-SWA. "
+                "Use FLASH_ATTN (FA4), TRITON_ATTN or FLEX_ATTENTION."
+            )
+
+        # R-SWA windows the *generated* tokens, so a decode-token's KV is not a
+        # pure causal function of the prefix and cannot be safely reused across
+        # requests via prefix caching. Only the prompt/image prefix is cacheable,
+        # but OCR is single-turn with image-led prompts that rarely share a
+        # prefix, so prefix caching brings little benefit while complicating the
+        # KV cache manager. Disable it for this model.
+        cache_config = vllm_config.cache_config
+        if cache_config.enable_prefix_caching:
+            cache_config.enable_prefix_caching = False
+            logger.info(
+                "Unlimited-OCR: disabling prefix caching (R-SWA decode KV is not "
+                "cacheable, and single-turn image-led prompts rarely hit the "
+                "prefix cache)."
+            )
+
+        UnlimitedOCRForCausalLMConfig._configure_vision(vllm_config)
+
+    @staticmethod
+    def _configure_vision(vllm_config: "VllmConfig") -> None:
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        mm_config = getattr(vllm_config.model_config, "multimodal_config", None)
+        if mm_config is not None:
+            if mm_config.mm_encoder_attn_backend is None:
+                mm_config.mm_encoder_attn_backend = AttentionBackendEnum.FLASH_ATTN
+            elif mm_config.mm_encoder_attn_backend == AttentionBackendEnum.FLASHINFER:
+                logger.warning(
+                    "Unlimited-OCR: FlashInfer is not supported for the vision "
+                    "encoder (the CLIP stage runs full attention without "
+                    "cu_seqlens); falling back to FlashAttention."
+                )
+                mm_config.mm_encoder_attn_backend = AttentionBackendEnum.FLASH_ATTN
+
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        text_config = model_config.hf_config.text_config
+        text_config.architectures = ["DeepseekV2ForCausalLM"]
+        sparse = getattr(model_config.hf_config, "sparse_attention_config", None)
+        if sparse is not None:
+            required = {
+                "training_stage": "dash",
+                "dash_stage0": "head_cls",
+                "sparse_main_rope_mode": "page2d",
+                "sparse_rope_mode": "page2d",
+                "sparse_rope_page_span": 0,
+                "use_sparse_attention": True,
+                "image_bucket_constraint": True,
+                "dash_image_only": True,
+            }
+            for key, value in required.items():
+                if sparse.get(key) != value:
+                    raise ValueError(f"Unlimited-OCR-2 requires {key}={value!r}")
+            if (
+                sparse.get("sparse_attention_freq")
+                != [1] * text_config.num_hidden_layers
+            ):
+                raise ValueError("Unlimited-OCR-2 requires DASH in every decoder layer")
+            if (
+                sparse["sparse_index_dim"]
+                != text_config.hidden_size // text_config.num_attention_heads
+            ):
+                raise ValueError("Unlimited-OCR-2 requires index_dim == head_dim")
+            if sparse["dash_sigma"] <= 0 or sparse["dash_topk_blocks"] <= 0:
+                raise ValueError("Unlimited-OCR-2 requires positive sigma and top-K")
+            # Token/page RoPE plus two DASH cache metadata channels.
+            pairs = sparse.get("sparse_rope_page_pairs", 1)
+            text_config.mrope_section = [
+                sparse["sparse_index_dim"] // 2 - pairs,
+                pairs,
+                0,
+                0,
+            ]
+            text_config.architectures = ["UnlimitedOCR2TextForCausalLM"]
+            text_config.unlimited_ocr2 = True
+            text_config.sparse_attention_config = sparse
+            window = sparse["sparse_local_block"] * sparse["sparse_block_size"]
+            requested = getattr(model_config.hf_config, "rswa_window", None)
+            if requested not in (None, 0, window):
+                raise ValueError(
+                    f"Unlimited-OCR-2 requires rswa_window={window} or 0 (full KV)"
+                )
+            model_config.hf_config.rswa_window = None if requested == 0 else window
+            text_config.rswa_window = model_config.hf_config.rswa_window
+            model_config.model_arch_config.rswa_window = text_config.rswa_window
+            return
+        if getattr(model_config.hf_config, "rswa_window", None) is None:
+            model_config.hf_config.rswa_window = 128
+        # Propagate rswa_window to text_config so that DeepseekAttention (which
+        # receives text_config as its vllm_config.model_config.hf_config via
+        # init_vllm_registered_model) can read it and create RSWAAttention.
+        rswa_window = model_config.hf_config.rswa_window
+        text_config.rswa_window = rswa_window
+
+    @staticmethod
+    def _configure_v2(vllm_config: "VllmConfig") -> None:
+        from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
+        from vllm.config.compilation import CompilationMode, CUDAGraphMode
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        # Generic JIT warmup submits text-only requests, which DASH cannot use.
+        vllm_config.kernel_config.enable_jit_warmup = False
+        compilation = vllm_config.compilation_config
+        breakable = is_breakable_cudagraph_enabled()
+        if not vllm_config.model_config.enforce_eager:
+            if compilation.mode not in (None, CompilationMode.NONE):
+                raise ValueError("Unlimited-OCR-2 currently requires compile mode NONE")
+            compilation.mode = CompilationMode.NONE
+            if compilation.cudagraph_mode is None:
+                compilation.cudagraph_mode = (
+                    CUDAGraphMode.FULL_AND_PIECEWISE
+                    if breakable
+                    else CUDAGraphMode.FULL_DECODE_ONLY
+                )
+            allowed_modes = {CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY}
+            if breakable:
+                allowed_modes.update(
+                    {CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL_AND_PIECEWISE}
+                )
+            if compilation.cudagraph_mode not in allowed_modes:
+                raise ValueError(
+                    "Unlimited-OCR-2 prefill graphs require "
+                    "VLLM_USE_BREAKABLE_CUDAGRAPH=1 and mode "
+                    "PIECEWISE or FULL_AND_PIECEWISE; full prefill graphs "
+                    "are not supported"
+                )
+        parallel = vllm_config.parallel_config
+        unsupported = {
+            "pipeline parallelism": parallel.pipeline_parallel_size != 1,
+            "context parallelism": (
+                parallel.decode_context_parallel_size != 1
+                or parallel.prefill_context_parallel_size != 1
+            ),
+            "dual batch overlap": parallel.enable_dbo,
+            "LoRA": vllm_config.lora_config is not None,
+            "speculative decoding": vllm_config.speculative_config is not None,
+            "quantized weights": vllm_config.model_config.quantization is not None,
+            "non-default KV dtype": vllm_config.cache_config.cache_dtype != "auto",
+            "KV transfer": vllm_config.kv_transfer_config is not None,
+        }
+        for feature, enabled in unsupported.items():
+            if enabled:
+                raise ValueError(f"Unlimited-OCR-2 does not support {feature}")
+        vllm_config.cache_config.enable_prefix_caching = False
+        backend = (
+            vllm_config.attention_config.backend or AttentionBackendEnum.FLASH_ATTN
+        )
+        if backend not in (
+            AttentionBackendEnum.FLASH_ATTN,
+            AttentionBackendEnum.FLASHINFER,
+        ):
+            raise ValueError("Unlimited-OCR-2 supports FLASH_ATTN or FLASHINFER")
+        text_config = vllm_config.model_config.hf_config.text_config
+        text_config.unlimited_ocr2_attention_backend = backend.name
+        if backend == AttentionBackendEnum.FLASHINFER:
+            compilation.cudagraph_num_of_warmups = max(
+                1, compilation.cudagraph_num_of_warmups
+            )
+        # DASH owns sparse selection and compute. Reuse Triton's paged-cache
+        # metadata, including R-SWA reclamation, for both compute backends.
+        vllm_config.attention_config.backend = AttentionBackendEnum.TRITON_ATTN
+        logger.info("Unlimited-OCR-2 DASH compute backend: %s", backend.name)
+        UnlimitedOCRForCausalLMConfig._configure_vision(vllm_config)
+        logger.info(
+            "Unlimited-OCR-2: output KV window=%s; input KV is retained for DASH.",
+            vllm_config.model_config.rswa_window,
+        )
+
+
+class Gemma4Config(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        """Configure attention for heterogeneous head dimensions.
+
+        Gemma4 uses different head dimensions for sliding window vs full attention
+        layers. The default FA3 on Hopper cannot handle head_dim > 256.
+
+        On SM90 with FP8 KV cache, use FA3 for supported layers and let the generic
+        FlashAttention selector upgrade larger head dimensions to FA4.
+        The multimodal-prefix composite routes image masks to Triton and causal
+        requests to this per-layer FA3/FA4 selection. For other configurations,
+        force FA4 for all layers to avoid the mixed
+        FA3+FA4 penalty.
+        When FA4 is not available, fall back to Triton.
+        """
+        model_config = vllm_config.model_config
+        arch_config = model_config.model_arch_config
+        layer_types = getattr(model_config.hf_text_config, "layer_types", None) or []
+        head_dims = {
+            layer_types[i]: arch_config[i].head_size
+            for i in range(min(arch_config.total_num_hidden_layers, len(layer_types)))
+        }
+
+        if len(set(head_dims.values())) <= 1:
+            return
+
+        from vllm.platforms import current_platform
+        from vllm.v1.attention.backends.fa_utils import is_fa_version_supported
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        max_head_dim = max(head_dims.values())
+
+        if is_fa_version_supported(4) and max_head_dim <= 512:
+            if (
+                vllm_config.attention_config.flash_attn_version is None
+                and vllm_config.attention_config.backend
+                in (None, AttentionBackendEnum.FLASH_ATTN)
+            ):
+                use_per_layer_fa = current_platform.is_device_capability_family(
+                    90
+                ) and vllm_config.cache_config.cache_dtype.startswith("fp8")
+                if use_per_layer_fa:
+                    logger.info(
+                        "Gemma4 model has heterogeneous head dimensions %s. Using "
+                        "per-layer FA3/FA4 selection for FP8 KV cache on SM90.",
+                        head_dims,
+                    )
+                else:
+                    vllm_config.attention_config.flash_attn_version = 4
+                    logger.info(
+                        "Gemma4 model has heterogeneous head dimensions %s. Using FA4 "
+                        "for all layers to avoid mixed FA3/FA4 penalty.",
+                        head_dims,
+                    )
+        elif current_platform.is_xpu():
+            logger.info(
+                "Gemma4 model has heterogeneous head dimensions %s. Leaving the "
+                "attention backend choice to the XPU platform.",
+                head_dims,
+            )
+        elif vllm_config.attention_config.backend is None:
+            vllm_config.attention_config.backend = AttentionBackendEnum.TRITON_ATTN
+            logger.info(
+                "Gemma4 model has heterogeneous head dimensions "
+                "%s. FA4 not available, forcing TRITON_ATTN backend.",
+                head_dims,
+            )
+
+
+class EmbeddingGemma2ModelConfig(Gemma4Config):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        # Trained with Matryoshka Representation Learning (see the model card),
+        # but the published configs don't declare the supported dimensions.
+        # Only fill in the default; keep explicit settings such as overrides.
+        hf_config = model_config.hf_config
+        if not hasattr(hf_config, "matryoshka_dimensions") and not hasattr(
+            hf_config, "is_matryoshka"
+        ):
+            hf_config.matryoshka_dimensions = [128, 256, 512, 768]
+
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        Gemma4Config.verify_and_update_config(vllm_config)
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        attn_config = vllm_config.attention_config
+        if attn_config.backend is None:
+            attn_config.backend = AttentionBackendEnum.TRITON_ATTN
+            logger.info(
+                "EmbeddingGemma2: attention backend not specified; defaulting to "
+                "TRITON_ATTN (validated backend for heterogeneous head dimensions)."
+            )
+        else:
+            logger.info(
+                "EmbeddingGemma2: using attention backend %s", attn_config.backend
+            )
+
+        model_config = vllm_config.model_config
+        if model_config.max_model_len > 8192 and getattr(
+            model_config, "original_max_model_len", None
+        ) in (None, -1):
+            model_config.max_model_len = 8192
+
+
+class DiffusionGemmaModelForBlockDiffusionConfig(VerifyAndUpdateConfig):
+    @classmethod
+    def verify_and_update_config(cls, vllm_config: "VllmConfig") -> None:
+        """Set up the diffusion config and defaults for DiffusionGemma.
+
+        Auto-creates DiffusionConfig from the HF config when the user
+        didn't pass ``--diffusion-config``. Diffusion sampling params are
+        read straight from generation_config.json at sampler-build time
+        (see DiffusionGemma's custom_sampler), not injected here.
+        """
+        # Inherit Gemma4's attention backend selection (FA4 on Hopper,
+        # TRITON_ATTN fallback for heterogeneous head dims).
+        Gemma4Config.verify_and_update_config(vllm_config)
+
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        attention_config = vllm_config.attention_config
+        if attention_config.backend == AttentionBackendEnum.FLASHINFER:
+            raise ValueError(
+                "FlashInfer does not support DiffusionGemma's mixed "
+                "causal/bidirectional attention. Use --attention-backend "
+                "FLASH_ATTN or TRITON_ATTN instead."
+            )
+        if attention_config.backend is None and not attention_config.use_non_causal:
+            # Only the sm_100 default backend order reads this flag (it puts
+            # FlashInfer first for causal models). Elsewhere Gemma4Config above
+            # keeps FlashInfer out: FA4 on every layer, else TRITON_ATTN.
+            attention_config.use_non_causal = True
+            logger.info(
+                "DiffusionGemma mixes causal and bidirectional attention in "
+                "one batch; setting use_non_causal=True so the default backend "
+                "order prefers FlashAttention over FlashInfer."
+            )
+
+        # Auto-create DiffusionConfig from HF config if not provided.
+        if vllm_config.diffusion_config is None:
+            from vllm.config.diffusion import DiffusionConfig
+
+            hf_config = vllm_config.model_config.hf_config
+            canvas_length = getattr(hf_config, "canvas_length", 256)
+            vllm_config.diffusion_config = DiffusionConfig(
+                canvas_length=canvas_length,
+            )
+
+        # The diffusion sampler materializes [num_seqs, canvas_length, vocab]
+        # fp32 transients, so concurrency is memory-bound (>8 OOMs a single H200).
+        # Default to 8 when the user didn't pass --max-num-seqs.
+        # We can't see the original None here (the engine already filled a generic
+        # default), so use >= DEFAULT_MAX_NUM_SEQS as a proxy, (the default is much
+        # larger than any deliberate value for this model)
+        from vllm.config.scheduler import SchedulerConfig
+
+        sc = vllm_config.scheduler_config
+        if sc is not None and sc.max_num_seqs >= SchedulerConfig.DEFAULT_MAX_NUM_SEQS:
+            sc.max_num_seqs = 8
+
+        # Remove the model's generation_config.json cap on max_new_tokens
+        # (256) so DiffusionGemma behaves like every other model: no
+        # server-wide limit, each request controls its own output length
+        # via max_tokens.  Setting to None causes get_diff_sampling_param
+        # to skip this key entirely.
+        model_config = vllm_config.model_config
+        if "max_new_tokens" not in model_config.override_generation_config:
+            model_config.override_generation_config["max_new_tokens"] = None
+            logger.info(
+                "DiffusionGemma: removing server-wide max_new_tokens cap "
+                "from generation_config.json (use "
+                "--override-generation-config to set a custom limit).",
+            )
+
+
+def _indexer_sparse_logits_supported(vllm_config: "VllmConfig") -> bool:
+    """Whether the DeepSeek V4.1 sparse-logits indexer can run: a two-level
+    (candidate block) model on SM100 with DeepGEMM's sparse MQA kernels and
+    DeepSelect, no decode/prefill context parallelism, and a DeepSelect top-k
+    backend. Mirrors DeepseekV41SparseIndexerMetadataBuilder's checks."""
+    from vllm.platforms import current_platform
+
+    hf_config = vllm_config.model_config.hf_text_config
+    block = getattr(hf_config, "candidate_block_size", 0)
+    topk_blocks = getattr(hf_config, "candidate_topk_blocks", 0)
+    parallel = vllm_config.parallel_config
+    if (
+        block <= 0
+        or topk_blocks <= 0
+        or not current_platform.is_cuda()
+        or not current_platform.is_device_capability_family(100)
+        or parallel.decode_context_parallel_size > 1
+        or parallel.prefill_context_parallel_size > 1
+        or vllm_config.kernel_config.sparse_indexer_topk_backend
+        not in ("auto", "deep_select")
+    ):
+        return False
+    from vllm.model_executor.kernels.attention.dsa.sparse_mqa_logits import (
+        check_deep_select_layout,
+        has_deep_select,
+        pick_sparse_block_kv,
+    )
+    from vllm.utils.deep_gemm import has_deep_gemm_sparse_mqa
+
+    if not (has_deep_gemm_sparse_mqa() and has_deep_select()):
+        return False
+    try:
+        pick_sparse_block_kv(block)
+        check_deep_select_layout(
+            topk_blocks * block, getattr(hf_config, "index_topk", 0)
+        )
+    except ValueError:
+        return False
+    return True
+
+
+class DeepseekV4ForCausalLMConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        # indexer_sparse_logits=None (default): enable the sparse-logits
+        # indexer wherever it is supported; True / False are kept as given.
+        attention_config = vllm_config.attention_config
+        if attention_config.indexer_sparse_logits is None:
+            attention_config.indexer_sparse_logits = _indexer_sparse_logits_supported(
+                vllm_config
+            )
+        _set_deepseek_indexer_logits_dtype(vllm_config)
+
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        quant_config = getattr(model_config.hf_config, "quantization_config", None)
+        if quant_config is not None and quant_config.get("quant_method") == "fp8":
+            model_type = getattr(model_config.hf_config, "model_type", None)
+            if model_type in ("deepseek_v4", "deepseek_v41"):
+                model_config.hf_config.quantization_config["quant_method"] = (
+                    "deepseek_v4_fp8"
+                )
+
+        hf_text_quant_config = getattr(
+            model_config.hf_text_config, "quantization_config", None
+        )
+        if (
+            hf_text_quant_config is not None
+            and hf_text_quant_config.get("quant_method") == "fp8"
+        ):
+            model_type = getattr(model_config.hf_text_config, "model_type", None)
+            if model_type in ("deepseek_v4", "deepseek_v41"):
+                model_config.hf_text_config.quantization_config["quant_method"] = (
+                    "deepseek_v4_fp8"
+                )
+
+
+class KimiK3ForConditionalGenerationConfig(VerifyAndUpdateConfig):
+    """Route MXFP4-checkpointed Kimi-K3 MoE experts to the MXFP4 interface.
+
+    Kimi-K3 ships its routed experts as compressed-tensors
+    ``mxfp4-pack-quantized`` (``quant_method="compressed-tensors"``), which
+    lands them on ``CompressedTensorsW4A4Mxfp4MoEMethod`` and its narrow kernel
+    selection. Rewriting ``quant_method`` to ``"mxfp4"`` selects ``Mxfp4Config``
+    (hence ``Mxfp4MoEMethod``) with its full backend set, while any non-MXFP4
+    checkpoint is left untouched. Covers both the main model and the MTP draft.
+
+    ``model_arch_config.quantization_config`` is a separate dict, snapshotted in
+    ``ModelConfig.__init__`` before this hook runs, and it is what
+    ``_verify_quantization`` reads when resolving the quant method. Patch it
+    alongside the hf configs so the rewrite lands before resolution; otherwise
+    the main model still resolves to compressed-tensors.
+    """
+
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        for cfg in (
+            model_config.hf_config,
+            model_config.hf_text_config,
+            model_config.model_arch_config,
+        ):
+            quant_config = getattr(cfg, "quantization_config", None)
+            if (
+                isinstance(quant_config, dict)
+                and quant_config.get("quant_method") == "compressed-tensors"
+                and quant_config.get("format") == "mxfp4-pack-quantized"
+            ):
+                quant_config["quant_method"] = "mxfp4"
+
+
+class GptOssForCausalLMConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        quant_config = getattr(model_config.hf_config, "quantization_config", None)
+        if quant_config is not None and quant_config.get("quant_method") == "mxfp4":
+            model_config.hf_config.quantization_config["quant_method"] = "gpt_oss_mxfp4"
+
+        hf_text_quant_config = getattr(
+            model_config.hf_text_config, "quantization_config", None
+        )
+        if (
+            hf_text_quant_config is not None
+            and hf_text_quant_config.get("quant_method") == "mxfp4"
+        ):
+            model_config.hf_text_config.quantization_config["quant_method"] = (
+                "gpt_oss_mxfp4"
+            )
+
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        structured_outputs_config = vllm_config.structured_outputs_config
+        if structured_outputs_config.reasoning_parser == "":
+            structured_outputs_config.reasoning_parser = "openai_gptoss"
+
+        # Increase the max capture size from 512 to 1024 for performance.
+        # NOTE(woosuk): This will increase the number of CUDA graphs
+        # from 67 to 83.
+        from vllm.platforms import current_platform
+
+        compilation_config = vllm_config.compilation_config
+        # Only override when the user has not set any capture size, and not on
+        # SM100, whose defaults are already wider.
+        if all(
+            getattr(compilation_config, name) is None
+            for name in (
+                "cudagraph_capture_sizes",
+                "max_cudagraph_capture_size",
+                "prefill_cudagraph_capture_token_sizes",
+                "max_prefill_cudagraph_capture_tokens",
+                "decode_cudagraph_capture_request_sizes",
+                "max_decode_cudagraph_capture_requests",
+            )
+        ) and not current_platform.is_device_capability_family(100):
+            # Cover every target decode query length as the legacy 1024-token cap
+            # does. Data parallelism turns dynamic speculative decoding off later.
+            query_lens = (
+                vllm_config.get_decode_cudagraph_query_lens(
+                    vllm_config.uniform_decode_query_len
+                )
+                if vllm_config.parallel_config.data_parallel_size == 1
+                else [vllm_config.uniform_decode_query_len]
+            )
+            # The token sizes the legacy 1024-token cap captures.
+            max_tokens = min(vllm_config.scheduler_config.max_num_batched_tokens, 1024)
+            sizes = {1, 2, 4, *range(8, 256, 8), *range(256, 1024, 16)}
+            compilation_config.prefill_cudagraph_capture_token_sizes = sorted(
+                {s for s in sizes if s < max_tokens} | {max_tokens}
+            )
+            compilation_config.max_decode_cudagraph_capture_requests = 1024 // min(
+                query_lens
+            )
+            logger.info(
+                "Overriding max cuda graph capture size to %d for performance.", 1024
+            )
 
 
 class GteNewModelConfig(VerifyAndUpdateConfig):
@@ -55,12 +902,58 @@ class GteNewModelConfig(VerifyAndUpdateConfig):
         }
 
 
+class HybridAttentionMambaModelConfig(VerifyAndUpdateConfig):
+    @classmethod
+    def verify_and_update_config(cls, vllm_config: "VllmConfig") -> None:
+        """Perform early validation and setup for hybrid attention/mamba models.
+
+        Block size alignment with mamba page sizes is handled later by
+        Platform.update_block_size_for_backend(), which runs after model
+        layers are constructed and the attention backend is known.
+
+        Args:
+            vllm_config: vLLM Config
+
+        """
+        # Enable FULL_AND_PIECEWISE by default
+        MambaModelConfig.verify_and_update_config(vllm_config)
+
+
 class JambaForSequenceClassificationConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
         pooler_config = model_config.pooler_config
+        assert pooler_config is not None
         if pooler_config.use_activation is None:
             pooler_config.use_activation = False
+
+
+class JinaEmbeddingsV5ModelConfig(VerifyAndUpdateConfig):
+    """Config handler for Jina Embeddings V5 embedding models."""
+
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        """Enable the bidirectional encoder backbone for -nano checkpoints.
+
+        The V5 family ships more than one backbone under a single
+        `architectures` entry: the `-small` variants are Qwen3 decoders, while
+        `-nano` is a bidirectional EuroBERT encoder. Upstream ships a separate
+        `configuration_*.py` per repository, so the config carries no backbone
+        field and the encoder variants are only identifiable by
+        `is_decoder=False`. For encoder checkpoints, set `is_causal=False` so the
+        Llama backbone uses EncoderOnlyAttention; `JinaEmbeddingsV5Model` then
+        dispatches to its encoder implementation.
+        """
+        if getattr(model_config.hf_config, "is_decoder", True):
+            return
+
+        model_config.hf_config.is_causal = False
+
+
+class JinaForRankingConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        model_config.hf_config.embedding_size = 512
 
 
 class JinaRobertaModelConfig(VerifyAndUpdateConfig):
@@ -91,6 +984,29 @@ class JinaRobertaModelConfig(VerifyAndUpdateConfig):
             }
 
 
+class JinaVLForSequenceClassificationConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        config = model_config.hf_config
+        config.num_labels = 1
+        config.get_text_config().num_labels = 1
+        pooler_config = model_config.pooler_config
+        assert pooler_config is not None
+        if pooler_config.logit_mean is None:
+            pooler_config.logit_mean = 2.65
+
+
+class Lfm3VlForConditionalGenerationConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        # The checkpoints nest the video processor config in processor_config.json,
+        # where the video loader lookup by processor name does not see it.
+        mm_config = model_config.multimodal_config
+        if mm_config is not None:
+            video_kwargs = mm_config.media_io_kwargs.setdefault("video", {})
+            video_kwargs.setdefault("video_backend", "qwen3_vl")
+
+
 class LlamaBidirectionalConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
@@ -105,11 +1021,178 @@ class LlamaBidirectionalConfig(VerifyAndUpdateConfig):
             "last": "LAST",
         }
 
-        pooling_type = pooling_type_map.get(hf_config.pooling, None)
-        if pooling_type is None:
-            raise ValueError(f"pool_type {hf_config.pooling!r} not supported")
+        pooling = getattr(hf_config, "pooling", None)
+        if pooling is None:
+            raise ValueError(
+                "This bidirectional model requires a 'pooling' field in its HF "
+                "config (one of 'avg', 'cls', 'last'), but none was found. "
+                "Unlike the VL variants, no default is assumed here because "
+                "silently picking a pooling for an embedding model can produce "
+                "wrong embeddings."
+            )
 
+        pooling_type = pooling_type_map.get(pooling)
+        if pooling_type is None:
+            raise ValueError(f"pool_type {pooling!r} not supported")
+
+        assert model_config.pooler_config is not None
         model_config.pooler_config.seq_pooling_type = pooling_type
+
+
+class LlamaNemotronVLConfig(VerifyAndUpdateConfig):
+    """Config handler for LlamaNemotronVL embedding models."""
+
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        from vllm.config.pooler import SequencePoolingType
+
+        hf_config = model_config.hf_config
+
+        # Set bidirectional attention on the language model config
+        hf_config.is_causal = False
+        if hasattr(hf_config, "llm_config"):
+            hf_config.llm_config.is_causal = False
+
+        if hasattr(hf_config, "vision_config"):
+            hf_config.patch_size = hf_config.vision_config.patch_size
+
+        # Set up pooling type
+        pooling_type_map: dict[str, SequencePoolingType] = {
+            "avg": "MEAN",
+            "cls": "CLS",
+            "last": "LAST",
+        }
+
+        # Get pooling type from config (check both top-level and llm_config)
+        pooling = getattr(hf_config, "pooling", None)
+        if pooling is None and hasattr(hf_config, "llm_config"):
+            pooling = getattr(hf_config.llm_config, "pooling", "avg")
+
+        assert isinstance(pooling, str)
+
+        pooling_type = pooling_type_map.get(pooling)
+        if pooling_type is None:
+            raise ValueError(f"pool_type {pooling!r} not supported")
+
+        assert model_config.pooler_config is not None
+        model_config.pooler_config.seq_pooling_type = pooling_type
+
+
+class MambaModelConfig(VerifyAndUpdateConfig):
+    @classmethod
+    def verify_and_update_config(cls, vllm_config: "VllmConfig") -> None:
+        """Enable FULL_AND_PIECEWISE cuda graph mode by default (required
+        to get good performance for mamba layers in V1).
+
+        Args:
+            vllm_config: vLLM Config
+
+        """
+        model_config = vllm_config.model_config
+        cache_config = vllm_config.cache_config
+
+        if cache_config.enable_prefix_caching:
+            if cache_config.mamba_cache_mode == "none":
+                cache_config.mamba_cache_mode = "align"
+                logger.info(
+                    "Mamba cache mode is set to '%s' for %s by default "
+                    "when prefix caching is enabled",
+                    cache_config.mamba_cache_mode,
+                    model_config.architecture,
+                )
+            assert vllm_config.scheduler_config.enable_chunked_prefill, (
+                "Chunked prefill is required for Mamba prefix caching."
+            )
+            # By default, mamba block size will be set to max_model_len (see
+            # below). When enabling prefix caching, we align mamba block size
+            # to the block size as the basic granularity for prefix caching.
+            if cache_config.mamba_block_size is None:
+                cache_config.mamba_block_size = cache_config.block_size
+        else:
+            if cache_config.mamba_cache_mode != "none":
+                cache_config.mamba_cache_mode = "none"
+                logger.warning(
+                    "Mamba cache mode is set to 'none' when prefix caching is disabled"
+                )
+            if cache_config.mamba_block_size is None:
+                cache_config.mamba_block_size = model_config.max_model_len
+
+
+class MiniMaxM3SparseForConditionalGenerationConfig(MiniMaxM3SparseConfig):
+    INDEX_CACHE_KEYS = ("use_index_cache", "index_topk_freq", "index_skip_topk_offset")
+
+    @classmethod
+    def verify_and_update_model_config(cls, model_config: "ModelConfig") -> None:
+        """Reject IndexCache overrides set on the outer VL config, where the
+        ROCm text model never reads them."""
+        from vllm.platforms import current_platform
+
+        overrides = model_config.hf_overrides
+        if not current_platform.is_rocm() or not isinstance(overrides, dict):
+            return
+        misplaced = [key for key in cls.INDEX_CACHE_KEYS if key in overrides]
+        if misplaced:
+            suggested = {"text_config": {key: overrides[key] for key in misplaced}}
+            raise ValueError(
+                "MiniMax-M3 reads IndexCache settings from text_config, so "
+                f"top-level {', '.join(misplaced)} would be ignored. Pass them as "
+                f"--hf-overrides '{json.dumps(suggested)}'."
+            )
+
+
+class NemotronHForCausalLMConfig(VerifyAndUpdateConfig):
+    DEFAULT_MAMBA_SSM_CACHE_DTYPE: "MambaDType" = "float32"
+    """Only `float32` is known to have no accuracy issues by default."""
+
+    @classmethod
+    def update_mamba_ssm_cache_dtype(
+        cls, *, cache_config: "CacheConfig", hf_config: "PreTrainedConfig"
+    ) -> None:
+        """Update mamba_ssm_cache_dtype for NemotronH models when set to 'auto'
+        (or not explicitly set), to the value specified in the HF config, or to
+        `float32` if not specified.
+        """
+        if cache_config.mamba_ssm_cache_dtype == "auto":
+            mamba_ssm_cache_dtype: MambaDType = getattr(
+                hf_config, "mamba_ssm_cache_dtype", cls.DEFAULT_MAMBA_SSM_CACHE_DTYPE
+            )
+            logger.info(
+                "Updating mamba_ssm_cache_dtype to '%s' for NemotronH model",
+                mamba_ssm_cache_dtype,
+            )
+            cache_config.mamba_ssm_cache_dtype = mamba_ssm_cache_dtype
+
+    @classmethod
+    def verify_and_update_config(cls, vllm_config: "VllmConfig") -> None:
+        cls.update_mamba_ssm_cache_dtype(
+            cache_config=vllm_config.cache_config,
+            hf_config=vllm_config.model_config.hf_config,
+        )
+
+
+class NemotronHNanoVLV2Config(VerifyAndUpdateConfig):
+    @classmethod
+    def verify_and_update_config(cls, vllm_config: "VllmConfig") -> None:
+        NemotronHForCausalLMConfig.update_mamba_ssm_cache_dtype(
+            cache_config=vllm_config.cache_config,
+            hf_config=vllm_config.model_config.hf_config.text_config,
+        )
+
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        mm_config = model_config.multimodal_config
+        if mm_config is not None:
+            video_kwargs = mm_config.media_io_kwargs.setdefault("video", {})
+            video_kwargs.setdefault("video_backend", "nemotron_vl")
+
+
+class Nemotron3_5TranscribeForConditionalGenerationConfig(VerifyAndUpdateConfig):
+    @classmethod
+    def verify_and_update_config(cls, vllm_config: "VllmConfig") -> None:
+        NemotronHForCausalLMConfig.update_mamba_ssm_cache_dtype(
+            cache_config=vllm_config.cache_config,
+            hf_config=vllm_config.model_config.hf_config.text_config,
+        )
 
 
 class NomicBertModelConfig(VerifyAndUpdateConfig):
@@ -144,85 +1227,28 @@ class NomicBertModelConfig(VerifyAndUpdateConfig):
         )
 
         head_dim = config.hidden_size // config.num_attention_heads
-        max_trained_positions = getattr(config, "max_trained_positions", 2048)
+        max_position_embeddings = getattr(config, "max_position_embeddings", 2048)
+        max_trained_positions = getattr(
+            config, "max_trained_positions", max_position_embeddings
+        )
+
+        rope_parameters = {
+            "max_trained_positions": max_trained_positions,
+            **(config.rope_parameters or {}),
+        }
 
         config.rotary_kwargs = {
             "head_size": head_dim,
-            "max_position": max_trained_positions,
-            "rope_parameters": config.rope_parameters,
+            "max_position": model_config.max_model_len,
+            "rope_parameters": rope_parameters,
         }
-
-        # we ignore config.rotary_scaling_factor so that for datasets shorter
-        # than max_trained_positions 2048, the results are consistent
-        # with SentenceTransformer.
-        # The context extension uses vllm style rope_theta and rope_parameters.
-        # See #17785 #18755
-        if (
-            not model_config.hf_overrides
-            and model_config.original_max_model_len is None
-        ):
-            # Default
-            # Reset max_model_len to max_trained_positions.
-            # nomic-embed-text-v2-moe the length is set to 512
-            # by sentence_bert_config.json.
-            max_model_len_before = model_config.max_model_len
-            max_model_len = min(model_config.max_model_len, max_trained_positions)
-
-            model_config.max_model_len = model_config.get_and_verify_max_len(
-                max_model_len
-            )
-
-            if model_config.max_model_len != max_model_len_before:
-                logger.warning(
-                    "Nomic context extension is disabled. "
-                    "Changing max_model_len from %s to %s. "
-                    "To enable context extension, see: "
-                    "https://github.com/vllm-project/vllm/tree/main/examples/offline_inference/context_extension.html",
-                    max_model_len_before,
-                    model_config.max_model_len,
-                )
-        else:
-            # We need to re-verify max_model_len to avoid lengths
-            # greater than position_embedding.
-            hf_text_config = model_config.hf_text_config
-
-            if isinstance(model_config.hf_overrides, dict):
-                # hf_overrides_kw
-                max_model_len = model_config.hf_overrides.get(
-                    "max_model_len", model_config.max_model_len
-                )
-            else:
-                # hf_overrides_fn
-                # This might be overridden by sentence_bert_config.json.
-                max_model_len = model_config.max_model_len
-
-            # reset hf_text_config for recalculate_max_model_len.
-            if hasattr(hf_text_config, "max_model_len"):
-                delattr(hf_text_config, "max_model_len")
-            hf_text_config.max_position_embeddings = max_trained_positions
-            hf_text_config.rope_parameters = config.rotary_kwargs["rope_parameters"]
-
-            # Update the cached derived_max_model_len to enforce the limit
-            model_config.model_arch_config.derived_max_model_len_and_key = (
-                float(max_trained_positions),
-                "max_position_embeddings",
-            )
-
-            # The priority of sentence_bert_config.json is higher
-            # than max_position_embeddings
-            encoder_config = deepcopy(model_config.encoder_config)
-            encoder_config.pop("max_seq_length", None)
-            model_config.encoder_config = encoder_config
-
-            model_config.max_model_len = model_config.get_and_verify_max_len(
-                max_model_len
-            )
 
 
 class Qwen2ForProcessRewardModelConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
         pooler_config = model_config.pooler_config
+        assert pooler_config is not None
 
         if pooler_config.step_tag_id is None:
             pooler_config.step_tag_id = 151651
@@ -232,9 +1258,10 @@ class Qwen2ForRewardModelConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
         pooler_config = model_config.pooler_config
+        assert pooler_config is not None
 
-        if pooler_config.softmax is None:
-            pooler_config.softmax = False
+        if pooler_config.use_activation is None:
+            pooler_config.use_activation = False
 
 
 class Qwen3ForSequenceClassificationConfig(VerifyAndUpdateConfig):
@@ -263,14 +1290,210 @@ class Qwen3VLForSequenceClassificationConfig(Qwen3ForSequenceClassificationConfi
     pass
 
 
-class JinaVLForSequenceClassificationConfig(VerifyAndUpdateConfig):
+class Qwen3_5ForConditionalGenerationConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        """Update mamba_ssm_cache_dtype for Qwen3.5 models when set to 'auto'
+        (or not explicitly set), to the value specified in the HF config's
+        mamba_ssm_dtype field. Warn if the user explicitly overrides it to a
+        different value.
+        """
+        cache_config = vllm_config.cache_config
+        hf_text_config = vllm_config.model_config.hf_text_config
+        mamba_ssm_dtype = getattr(hf_text_config, "mamba_ssm_dtype", None)
+        if cache_config.mamba_ssm_cache_dtype == "auto":
+            if mamba_ssm_dtype is not None:
+                cache_config.mamba_ssm_cache_dtype = mamba_ssm_dtype
+        elif (
+            mamba_ssm_dtype is not None
+            and cache_config.mamba_ssm_cache_dtype != mamba_ssm_dtype
+        ):
+            logger.warning(
+                "Qwen3.5 model specifies mamba_ssm_dtype='%s' in its config, "
+                "but --mamba-ssm-cache-dtype='%s' was passed. "
+                "Using the user-specified value.",
+                mamba_ssm_dtype,
+                cache_config.mamba_ssm_cache_dtype,
+            )
+
+
+class Qwen3_5ForCausalLMConfig(Qwen3_5ForConditionalGenerationConfig):
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        Qwen3_5ForConditionalGenerationConfig.verify_and_update_config(vllm_config)
+
+        # Text-only Qwen3.5 models use one-dimensional positions. Remove the
+        # M-RoPE fields inherited from the multimodal configuration.
+        hf_text_config = vllm_config.model_config.hf_text_config
+        rope_parameters = getattr(hf_text_config, "rope_parameters", None)
+        if rope_parameters is not None:
+            rope_parameters.pop("mrope_section", None)
+            rope_parameters.pop("mrope_interleaved", None)
+
+
+def _strip_qwen4_exp_mrope(model_config: "ModelConfig") -> None:
+    configs = {
+        id(config): config
+        for config in (
+            getattr(model_config, "hf_config", None),
+            model_config.hf_text_config,
+        )
+        if config is not None
+    }
+    for config in configs.values():
+        rope_parameters = getattr(config, "rope_parameters", None)
+        if rope_parameters is not None:
+            rope_parameters.pop("mrope_section", None)
+            rope_parameters.pop("mrope_interleaved", None)
+
+
+class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConfig):
+    """Apply the Qwen3.5 hybrid-cache contract to Qwen4Exp."""
+
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        from vllm.platforms import current_platform
+
+        Qwen3_5ForConditionalGenerationConfig.verify_and_update_config(vllm_config)
+        text_config = vllm_config.model_config.hf_text_config
+        if text_config.hc_count <= 1:
+            raise ValueError("Qwen4Exp requires hc_count > 1")
+        parallel_config = vllm_config.parallel_config
+        # MoE SP also enables HC SP without the explicit HC flag.
+        if (
+            current_platform.is_cuda_alike()
+            and parallel_config.use_sequence_parallel_moe
+            and parallel_config.pipeline_parallel_size != 1
+        ):
+            raise ValueError("Qwen4Exp MoE SP requires PP=1")
+
+        uses_ple_or_qsa = bool(text_config.ple_layer_ids) or (
+            getattr(text_config, "indexer_n_heads", None) is not None
+        )
+        if uses_ple_or_qsa and (
+            parallel_config.enable_dbo or parallel_config.ubatch_size > 1
+        ):
+            raise NotImplementedError(
+                "Qwen4Exp PLE/QSA does not support dual-batch overlap or microbatching"
+            )
+        multimodal_config = vllm_config.model_config.multimodal_config
+        if multimodal_config is not None and multimodal_config.language_model_only:
+            _strip_qwen4_exp_mrope(vllm_config.model_config)
+        spec_config = vllm_config.speculative_config
+        if spec_config is not None and spec_config.method not in {
+            "mtp",
+            "ngram",
+            "ngram_gpu",
+        }:
+            raise NotImplementedError(
+                "Qwen4Exp speculative decoding supports only its native MTP "
+                "checkpoint and linear n-gram proposers"
+            )
+
+
+class Qwen4ExpForCausalLMConfig(Qwen4ExpForConditionalGenerationConfig):
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        Qwen4ExpForConditionalGenerationConfig.verify_and_update_config(vllm_config)
+
+        _strip_qwen4_exp_mrope(vllm_config.model_config)
+
+
+class Qwen4ExpMTPConfig(Qwen4ExpForConditionalGenerationConfig):
+    """Preserve MRoPE for a VL target and use 1D RoPE for a text target."""
+
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        Qwen4ExpForConditionalGenerationConfig.verify_and_update_config(vllm_config)
+        if hasattr(vllm_config.model_config.hf_config, "vision_config"):
+            return
+        _strip_qwen4_exp_mrope(vllm_config.model_config)
+
+
+class ColQwen3_5Config(Qwen3_5ForConditionalGenerationConfig):
+    """Apply the attention contract declared by a ColQwen3.5 checkpoint."""
+
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
-        config = model_config.hf_config
-        config.num_labels = 1
+        configs = {
+            id(config): config
+            for config in (
+                model_config.hf_config,
+                model_config.hf_text_config,
+            )
+        }
+        declarations = [
+            contract
+            for config in configs.values()
+            if (contract := getattr(config, "retrieval_attention_contract", None))
+            is not None
+        ]
+        supported = {"causal", "bidirectional"}
+        if not declarations:
+            raise ValueError(
+                "ColQwen3.5 checkpoints must declare "
+                "retrieval_attention_contract as 'causal' or 'bidirectional'"
+            )
+        if (
+            any(not isinstance(contract, str) for contract in declarations)
+            or any(contract not in supported for contract in declarations)
+            or len(set(declarations)) != 1
+        ):
+            raise ValueError(
+                "unsupported or conflicting ColQwen3.5 "
+                f"retrieval_attention_contract declarations: {declarations!r}"
+            )
+        is_causal = declarations[0] == "causal"
+        for config in configs.values():
+            config.is_causal = is_causal
+
+
+class D3ForSequenceClassificationConfig(Qwen3_5ForConditionalGenerationConfig):
+    """Apply the contract declared by a Decision 3.0 `decision_config.json`."""
+
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        hf_config = model_config.hf_config
+        decision = getattr(hf_config, "decision_config", None)
+        if not isinstance(decision, dict):
+            raise ValueError("Decision 3.0 checkpoints need a decision_config.json")
+        if decision.get("format_version") != 1:
+            raise ValueError(
+                "unsupported decision_config.json format_version "
+                f"{decision.get('format_version')!r}; vLLM reads version 1"
+            )
+        if decision.get("pooling", "last") != "last":
+            raise ValueError(
+                f"unsupported decision_config.json pooling {decision['pooling']!r}"
+            )
+        attention_mode = decision.get("attention_mode", "causal")
+        if attention_mode not in ("causal", "noncausal_full_attention"):
+            raise ValueError(
+                f"unsupported decision_config.json attention_mode {attention_mode!r}"
+            )
+        codes = decision.get("codes")
+        token_ids = decision.get("token_ids")
+        if not codes or not isinstance(token_ids, list) or len(codes) != len(token_ids):
+            raise ValueError(
+                "decision_config.json must list one token id per answer code"
+            )
+
+        # The full attention layers read the whole prompt in both directions;
+        # the Gated DeltaNet layers stay causal.
+        is_causal = attention_mode == "causal"
+        for config in {
+            id(config): config for config in (hf_config, model_config.hf_text_config)
+        }.values():
+            config.is_causal = is_causal
+        # One readout row per answer code.
+        hf_config.id2label = dict(enumerate(codes))
+
+        # Probabilities only exist over a question's own options, so the head
+        # returns raw code logits unless activation is requested.
         pooler_config = model_config.pooler_config
-        if pooler_config.logit_bias is None:
-            pooler_config.logit_bias = 2.65
+        assert pooler_config is not None
+        if pooler_config.use_activation is None:
+            pooler_config.use_activation = False
 
 
 class SnowflakeGteNewModelConfig(VerifyAndUpdateConfig):
@@ -293,314 +1516,98 @@ class SnowflakeGteNewModelConfig(VerifyAndUpdateConfig):
         }
 
 
-class GptOssForCausalLMConfig(VerifyAndUpdateConfig):
+class VoyageQwen3BidirectionalEmbedModelConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        model_config.hf_config.is_causal = False
+        model_config.hf_config.embedding_size = model_config.hf_config.num_labels
+
+
+class LongcatFlashNgramForCausalLMConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
-        structured_outputs_config = vllm_config.structured_outputs_config
-        if structured_outputs_config.reasoning_parser == "":
-            structured_outputs_config.reasoning_parser = "openai_gptoss"
+        # LongCat-Flash-Lite's zero-expert MoE trips a data-dependent assert
+        # under torch.compile, and its n-gram inputs_embeds are only wired for
+        # FULL cudagraph capture (PIECEWISE prefill drops them). Default to
+        # no-compile + FULL cudagraph (prefill runs eager) unless the user
+        # configured compilation explicitly.
+        from vllm.config.compilation import CompilationMode, CUDAGraphMode
 
-        # Increase the max capture size from 512 to 1024 for performance.
-        # NOTE(woosuk): This will increase the number of CUDA graphs
-        # from 67 to 83.
         compilation_config = vllm_config.compilation_config
-        # Only override when the user has not set either of
-        # cudagraph_capture_sizes or max_cudagraph_capture_size.
-        if (
-            compilation_config.cudagraph_capture_sizes is None
-            and compilation_config.max_cudagraph_capture_size is None
-        ):
-            compilation_config.max_cudagraph_capture_size = 1024
-            logger.info(
-                "Overriding max cuda graph capture size to %d for performance.", 1024
-            )
-
-
-class MambaModelConfig(VerifyAndUpdateConfig):
-    @classmethod
-    def verify_and_update_config(cls, vllm_config: "VllmConfig") -> None:
-        """
-        Enable FULL_AND_PIECEWISE cuda graph mode by default (required
-        to get good performance for mamba layers in V1).
-
-        Args:
-            vllm_config: vLLM Config
-        """
-        model_config = vllm_config.model_config
-        cache_config = vllm_config.cache_config
-
-        if cache_config.enable_prefix_caching:
-            if cache_config.mamba_cache_mode == "none":
-                cache_config.mamba_cache_mode = (
-                    "all" if model_config.supports_mamba_prefix_caching else "align"
-                )
-                logger.warning(
-                    "Mamba cache mode is set to '%s' for %s by default "
-                    "when prefix caching is enabled",
-                    cache_config.mamba_cache_mode,
-                    model_config.architecture,
-                )
-            if (
-                cache_config.mamba_cache_mode == "all"
-                and not model_config.supports_mamba_prefix_caching
-            ):
-                cache_config.mamba_cache_mode = "align"
-                logger.warning(
-                    "Hybrid or mamba-based model detected without support "
-                    "for prefix caching with Mamba cache 'all' mode: "
-                    "falling back to 'align' mode."
-                )
-            if cache_config.mamba_cache_mode == "align":
-                assert vllm_config.scheduler_config.enable_chunked_prefill, (
-                    "Chunked prefill is required for mamba cache mode 'align'."
-                )
-                assert not vllm_config.speculative_config, (
-                    "Mamba cache mode 'align' is currently not compatible "
-                    "with speculative decoding."
-                )
-            logger.info(
-                "Warning: Prefix caching in Mamba cache '%s' "
-                "mode is currently enabled. "
-                "Its support for Mamba layers is experimental. "
-                "Please report any issues you may observe.",
-                cache_config.mamba_cache_mode,
-            )
-            # By default, mamba block size will be set to max_model_len (see
-            # below). When enabling prefix caching, we align mamba block size
-            # to the block size as the basic granularity for prefix caching.
-            if cache_config.mamba_block_size is None:
-                cache_config.mamba_block_size = cache_config.block_size
-        else:
-            if cache_config.mamba_cache_mode != "none":
-                cache_config.mamba_cache_mode = "none"
-                logger.warning(
-                    "Mamba cache mode is set to 'none' when prefix caching is disabled"
-                )
-            if cache_config.mamba_block_size is None:
-                cache_config.mamba_block_size = model_config.max_model_len
-
-
-class HybridAttentionMambaModelConfig(VerifyAndUpdateConfig):
-    @classmethod
-    def verify_and_update_config(cls, vllm_config: "VllmConfig") -> None:
-        """
-        Ensure that page size of attention layers is greater than or
-        equal to the mamba layers. If not, automatically set the attention
-        block size to ensure that it is. If the attention page size is
-        strictly greater than the mamba page size, we pad the mamba page size
-        to make them equal.
-
-        Args:
-            vllm_config: vLLM Config
-        """
-        # Save the user input before it gets modified by MambaModelConfig
-        mamba_block_size = vllm_config.cache_config.mamba_block_size
-        # Enable FULL_AND_PIECEWISE by default
-        MambaModelConfig.verify_and_update_config(vllm_config)
-
-        attention_config = vllm_config.attention_config
-        cache_config = vllm_config.cache_config
-        model_config = vllm_config.model_config
-        parallel_config = vllm_config.parallel_config
-
-        if cache_config.cache_dtype == "auto":
-            kv_cache_dtype = model_config.dtype
-        else:
-            kv_cache_dtype = STR_DTYPE_TO_TORCH_DTYPE[cache_config.cache_dtype]
-
-        # get attention page size (for 1 token)
-        # Attention backend constraints:
-        # - FlashAttention (FA) requires block size to be multiple of 16
-        # - MLA (Multi-head Latent Attention) requires larger alignment:
-        #   * CUTLASS_MLA backend: kernel_block_size 128 alignment
-        #   * Other MLA backends: kernel_block_size 64 alignment
-        if model_config.use_mla:
-            use_cutlass_mla = (
-                attention_config.backend == AttentionBackendEnum.CUTLASS_MLA
-            )
-            kernel_block_alignment_size = 128 if use_cutlass_mla else 64
-            attn_page_size_1_token = MLAAttentionSpec(
-                block_size=1,
-                num_kv_heads=model_config.get_num_kv_heads(parallel_config),
-                head_size=model_config.get_head_size(),
-                dtype=kv_cache_dtype,
-            ).page_size_bytes
-        else:
-            kernel_block_alignment_size = 16
-            if (
-                current_platform.is_device_capability_family(100)
-                and model_config.get_head_size() == 256
-                and (
-                    attention_config.backend is None
-                    or attention_config.backend == AttentionBackendEnum.FLASHINFER
-                )
-            ):
-                # https://github.com/flashinfer-ai/flashinfer/issues/1993 reports that`
-                # head size 256 and block size 16 is not supported on blackwell.
-                kernel_block_alignment_size = 32
-            attn_page_size_1_token = FullAttentionSpec(
-                block_size=1,
-                num_kv_heads=model_config.get_num_kv_heads(parallel_config),
-                head_size=model_config.get_head_size(),
-                dtype=kv_cache_dtype,
-            ).page_size_bytes
-
-        model_cls, _ = ModelRegistry.resolve_model_cls(
-            model_config.architecture,
-            model_config=model_config,
-        )
-
-        # get mamba page size
-        mamba_page_size = MambaSpec(
-            shapes=model_cls.get_mamba_state_shape_from_config(vllm_config),
-            dtypes=model_cls.get_mamba_state_dtype_from_config(vllm_config),
-            block_size=-1,  # block_size doesn't matter for mamba page size
-        ).page_size_bytes
-
-        # Model may be marked as is_hybrid
-        #  but mamba is skipped via config,
-        #  return directly
-        if mamba_page_size == 0:
-            return
-
-        if cache_config.mamba_cache_mode == "all":
-            # With prefix caching, select attention block size to
-            # optimize for mamba kernel performance
-
-            # Mamba2 SSD kernel uses a chunk_size, e.g. 256
-            # Align the block to the kernel: use lowest multiple of chunk_size
-            # of attention tokens that would fit mamba_page_size:
-            # e.g. for mamba page size = 788kB
-            #          attn_1_token = 2kB -> fits ~394 tokens
-            #      then round up to a multiple of 256 -> 512 tokens
-            # End result:
-            #  attn_block_size = 512
-            #  mamba_block_size = 512 (aligned to a multiple of chunk_size)
-            # TODO(tdoublep): this constraint can be relaxed fairly
-            # easily by changing the way we layout chunks in the
-            # mamba2 kernels.
-
-            base_chunk_size = mamba_block_size or model_config.get_mamba_chunk_size()
-            attn_tokens_per_mamba_state = cdiv(mamba_page_size, attn_page_size_1_token)
-            chunk_size = lcm(base_chunk_size, kernel_block_alignment_size)
-            attn_block_size = chunk_size * cdiv(attn_tokens_per_mamba_state, chunk_size)
-            cache_config.mamba_block_size = attn_block_size
-        else:
-            # Without prefix caching, select minimum valid attention block size
-            # to minimize mamba state padding
-
-            # Calculate minimum attention block size that satisfies both:
-            # 1. Backend alignment requirements (kernel_block_alignment_size)
-            # 2. Mamba page size compatibility (attn_page_size >= mamba_page_size)
-            attn_block_size = kernel_block_alignment_size * cdiv(
-                mamba_page_size, kernel_block_alignment_size * attn_page_size_1_token
-            )
-
-        # override attention block size if either (a) the
-        # user has not set it or (b) the user has set it
-        # too small.
-        if cache_config.block_size is None or cache_config.block_size < attn_block_size:
-            cache_config.block_size = attn_block_size
-            logger.info(
-                "Setting attention block size to %d tokens "
-                "to ensure that attention page size is >= mamba page size.",
-                attn_block_size,
-            )
-
-        # By default, mamba block size will be set to max_model_len.
-        # When enabling prefix caching and using align mamba cache
-        # mode, we align mamba block size to the block size as the
-        # basic granularity for prefix caching.
-        if cache_config.mamba_cache_mode == "align":
-            cache_config.mamba_block_size = cache_config.block_size
-
-        # compute new attention page size
-        attn_page_size = cache_config.block_size * attn_page_size_1_token
-
-        assert attn_page_size >= mamba_page_size
-
-        if attn_page_size == mamba_page_size:
-            # don't need to pad mamba page size
-            return
-
-        # pad mamba page size to exactly match attention
-        if (
-            cache_config.mamba_page_size_padded is None
-            or cache_config.mamba_page_size_padded != attn_page_size
-        ):
-            cache_config.mamba_page_size_padded = attn_page_size
-            mamba_padding_pct = (
-                100 * (attn_page_size - mamba_page_size) / mamba_page_size
-            )
-            logger.info(
-                "Padding mamba page size by %.2f%% to ensure "
-                "that mamba page size and attention page size are "
-                "exactly equal.",
-                mamba_padding_pct,
-            )
-
-
-class DeepseekV32ForCausalLM(VerifyAndUpdateConfig):
-    @classmethod
-    def verify_and_update_config(cls, vllm_config: "VllmConfig") -> None:
-        """
-        Updated fp8 cache to custom "fp8_ds_mla" format for DeepSeekV32
-        """
-        hf_config = vllm_config.model_config.hf_config
-
-        # Mirror the check in vllm/model_executor/models/deepseek_v2.py
-        is_v32 = hasattr(hf_config, "index_topk")
-        assert is_v32
-
-        # For DeepSeekV3.2, a custom fp8 format is used when fp8 kv-cache is enabled.
-        cache_config = vllm_config.cache_config
-        if cache_config.cache_dtype.startswith("fp8"):
-            cache_config.cache_dtype = "fp8_ds_mla"
-            logger.info("Using custom fp8 kv-cache format for DeepSeekV3.2")
-        if cache_config.cache_dtype == "bfloat16":
-            cache_config.cache_dtype = "auto"
-            logger.info("Using bfloat16 kv-cache for DeepSeekV3.2")
-
-
-class NemotronHForCausalLMConfig(VerifyAndUpdateConfig):
-    @staticmethod
-    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
-        """Update mamba_ssm_cache_dtype for NemotronH models when set to 'auto'
-        (or not explicitly set), to the value specified in the HF config, or to
-        float16 if not specified.
-        """
-        cache_config = vllm_config.cache_config
-        if cache_config.mamba_ssm_cache_dtype == "auto":
-            hf_config = vllm_config.model_config.hf_config
-            mamba_ssm_cache_dtype = getattr(
-                hf_config, "mamba_ssm_cache_dtype", "float16"
-            )
-            logger.info(
-                "Updating mamba_ssm_cache_dtype to '%s' for NemotronH model",
-                mamba_ssm_cache_dtype,
-            )
-            cache_config.mamba_ssm_cache_dtype = mamba_ssm_cache_dtype
+        if compilation_config.mode is None:
+            compilation_config.mode = CompilationMode.NONE
+        if compilation_config.cudagraph_mode is None:
+            compilation_config.cudagraph_mode = CUDAGraphMode.FULL
 
 
 MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
-    "GteModel": SnowflakeGteNewModelConfig,
-    "GteNewModel": GteNewModelConfig,
-    "GteNewForSequenceClassification": GteNewModelConfig,
+    "AliceAIForCausalLM": AliceAIForCausalLMConfig,
+    "ColBERTJinaRobertaModel": JinaRobertaModelConfig,
+    "ColQwen3_5": ColQwen3_5Config,
+    "D3ForSequenceClassification": D3ForSequenceClassificationConfig,
+    "DeepseekV4ForCausalLM": DeepseekV4ForCausalLMConfig,
+    "DeepseekV4ForConditionalGeneration": DeepseekV4ForCausalLMConfig,
+    "DeepseekV41ForCausalLM": DeepseekV4ForCausalLMConfig,
+    "DeepseekV32ForCausalLM": DeepseekV32ForCausalLM,
+    "DiffusionGemmaForBlockDiffusion": DiffusionGemmaModelForBlockDiffusionConfig,  # noqa: E501
+    "EmbeddingGemma2Model": EmbeddingGemma2ModelConfig,
+    "Ernie4_5_VLMoeForConditionalGeneration": Ernie4_5_VLMoeForConditionalGenerationConfig,  # noqa: E501
+    "FalconMambaForCausalLM": MambaModelConfig,
     "Gemma3TextModel": Gemma3TextModelConfig,
+    "Gemma4ForCausalLM": Gemma4Config,
+    "Gemma4ForConditionalGeneration": Gemma4Config,
+    "Gemma4UnifiedForConditionalGeneration": Gemma4Config,
+    "Glm5NextForCausalLM": Glm5NextModelConfig,
+    "Glm5NextForConditionalGeneration": Glm5NextModelConfig,
+    "GlmMoeDsaForCausalLM": GlmMoeDsaForCausalLM,
+    "GptOssForCausalLM": GptOssForCausalLMConfig,
+    "LongcatFlashNgramForCausalLM": LongcatFlashNgramForCausalLMConfig,
+    "GteModel": SnowflakeGteNewModelConfig,
+    "GteNewForSequenceClassification": GteNewModelConfig,
+    "GteNewModel": GteNewModelConfig,
+    "JambaForSequenceClassification": JambaForSequenceClassificationConfig,
+    "JinaEmbeddingsV5Model": JinaEmbeddingsV5ModelConfig,
+    "JinaForRanking": JinaForRankingConfig,
+    "JinaVLForRanking": JinaVLForSequenceClassificationConfig,
+    "KimiK3ForConditionalGeneration": KimiK3ForConditionalGenerationConfig,
+    "KimiK3MTPModel": KimiK3ForConditionalGenerationConfig,
+    "Lfm3VlForConditionalGeneration": Lfm3VlForConditionalGenerationConfig,
     "LlamaBidirectionalForSequenceClassification": LlamaBidirectionalConfig,
     "LlamaBidirectionalModel": LlamaBidirectionalConfig,
+    "LlamaNemotronVLForSequenceClassification": LlamaNemotronVLConfig,
+    "LlamaNemotronVLModel": LlamaNemotronVLConfig,
+    "MiniMaxM3SparseForCausalLM": MiniMaxM3SparseConfig,
+    "Mamba2ForCausalLM": MambaModelConfig,
+    "MambaForCausalLM": MambaModelConfig,
+    "MiniMaxM3SparseForConditionalGeneration": (
+        MiniMaxM3SparseForConditionalGenerationConfig
+    ),
+    "MistralLarge4ForCausalLM": MistralLarge4ForCausalLM,
+    "MuseGlimmerForCausalLM": MuseGlimmerAttentionConfig,
+    "MuseGlimmerForConditionalGeneration": MuseGlimmerAttentionConfig,
+    "NemotronHForCausalLM": NemotronHForCausalLMConfig,
+    "NemotronHPuzzleForCausalLM": NemotronHForCausalLMConfig,
+    "NemotronH_Nano_VL_V2": NemotronHNanoVLV2Config,
+    "NemotronH_Nano_Omni_Reasoning_V3": NemotronHNanoVLV2Config,
+    "NemotronH_Super_Omni_Reasoning_V3": NemotronHNanoVLV2Config,
+    "NemotronH_Omni_Reasoning_V3": NemotronHNanoVLV2Config,
+    "Nemotron3_5TranscribeForConditionalGeneration": (
+        Nemotron3_5TranscribeForConditionalGenerationConfig
+    ),
     "NomicBertModel": NomicBertModelConfig,
+    "PixtralForConditionalGeneration": PixtralForConditionalGenerationConfig,
     "Qwen2ForProcessRewardModel": Qwen2ForProcessRewardModelConfig,
     "Qwen2ForRewardModel": Qwen2ForRewardModelConfig,
     "Qwen3ForSequenceClassification": Qwen3ForSequenceClassificationConfig,
     "Qwen3VLForSequenceClassification": Qwen3VLForSequenceClassificationConfig,
+    "Qwen3_5ForCausalLM": Qwen3_5ForCausalLMConfig,
+    "Qwen3_5ForConditionalGeneration": Qwen3_5ForConditionalGenerationConfig,
+    "Qwen3_5MoeForCausalLM": Qwen3_5ForCausalLMConfig,
+    "Qwen3_5MoeForConditionalGeneration": Qwen3_5ForConditionalGenerationConfig,
+    "Qwen4ExpForCausalLM": Qwen4ExpForCausalLMConfig,
+    "Qwen4ExpForConditionalGeneration": (Qwen4ExpForConditionalGenerationConfig),
+    "Qwen4ExpMTP": Qwen4ExpMTPConfig,
+    "UnlimitedOCRForCausalLM": UnlimitedOCRForCausalLMConfig,
+    "VoyageQwen3BidirectionalEmbedModel": VoyageQwen3BidirectionalEmbedModelConfig,
     "XLMRobertaModel": JinaRobertaModelConfig,
-    "JinaVLForRanking": JinaVLForSequenceClassificationConfig,
-    "JambaForSequenceClassification": JambaForSequenceClassificationConfig,
-    "GptOssForCausalLM": GptOssForCausalLMConfig,
-    "MambaForCausalLM": MambaModelConfig,
-    "Mamba2ForCausalLM": MambaModelConfig,
-    "FalconMambaForCausalLM": MambaModelConfig,
-    "DeepseekV32ForCausalLM": DeepseekV32ForCausalLM,
-    "NemotronHForCausalLM": NemotronHForCausalLMConfig,
 }

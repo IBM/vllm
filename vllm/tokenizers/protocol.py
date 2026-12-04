@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, overload
 
 if TYPE_CHECKING:
     from transformers import BatchEncoding
 
-    from vllm.entrypoints.chat_utils import ChatCompletionMessageParam
+    from vllm.renderers.chat_utils import ChatCompletionMessageParam
 
 
 class TokenizerLike(Protocol):
@@ -55,6 +56,10 @@ class TokenizerLike(Protocol):
 
     @property
     def max_token_id(self) -> int:
+        raise NotImplementedError
+
+    @property
+    def max_chars_per_token(self) -> int:
         raise NotImplementedError
 
     @property
@@ -112,12 +117,14 @@ class TokenizerLike(Protocol):
     def convert_tokens_to_string(self, tokens: list[str]) -> str:
         raise NotImplementedError
 
-    def decode(self, ids: list[int] | int, skip_special_tokens: bool = False) -> str:
+    def decode(
+        self, ids: Sequence[int] | int, skip_special_tokens: bool = False
+    ) -> str:
         raise NotImplementedError
 
     def convert_ids_to_tokens(
         self,
-        ids: list[int],
+        ids: Sequence[int],
         skip_special_tokens: bool = False,
     ) -> list[str]:
         raise NotImplementedError

@@ -10,10 +10,6 @@
 # these unit tests do *not* test correctness of LMCache-side or vLLM-side logic
 # it is to ensure that assumptions LMCache makes about vLLM's interface are stable
 
-import pytest
-
-from vllm.platforms import current_platform
-
 
 def assumes(obj, attr, is_callable=False, is_instance_of=None):
     import inspect
@@ -54,9 +50,6 @@ def assumes(obj, attr, is_callable=False, is_instance_of=None):
                 assert isinstance(attr_value, is_instance_of), assumption_msg
 
 
-@pytest.mark.skipif(
-    current_platform.is_rocm(), reason="Requires libcudart.so, not available on ROCm"
-)
 def test_multimodal_interface():
     # protect against interface changes
     from vllm.multimodal.inputs import PlaceholderRange
@@ -65,9 +58,6 @@ def test_multimodal_interface():
     assumes(PlaceholderRange, "length")
 
 
-@pytest.mark.skipif(
-    current_platform.is_rocm(), reason="Requires libcudart.so, not available on ROCm"
-)
 def test_config_interface():
     # protect against interface changes
     from vllm.config import VllmConfig
@@ -132,9 +122,6 @@ def test_config_interface():
     )
 
 
-@pytest.mark.skipif(
-    current_platform.is_rocm(), reason="Requires libcudart.so, not available on ROCm"
-)
 def test_request_interface():
     # protect against interface changes
     from types import NoneType
@@ -142,12 +129,14 @@ def test_request_interface():
     from vllm.sampling_params import SamplingParams
     from vllm.v1.request import Request
 
+    sampling_params = SamplingParams(max_tokens=10)
+    sampling_params.update_from_generation_config({}, eos_token_id=100)
+
     req = Request(
         request_id="test_request",
         prompt_token_ids=[1, 2, 3],
-        sampling_params=SamplingParams(max_tokens=10),
+        sampling_params=sampling_params,
         pooling_params=None,
-        eos_token_id=100,
         lora_request=None,
     )
     assumes(req, "mm_features", is_instance_of=(list, NoneType))
@@ -188,6 +177,7 @@ def test_sampling_params_interface():
     sampling_params = SamplingParams(
         extra_args={"kv_transfer_params": kv_transfer_params}
     )
+    assert sampling_params.extra_args is not None
     assert sampling_params.extra_args["kv_transfer_params"] == kv_transfer_params
 
 
@@ -209,7 +199,6 @@ def test_forward_context_interface():
     from vllm.forward_context import ForwardContext
 
     assumes(ForwardContext, "no_compile_layers", is_instance_of=dict)
-    assumes(ForwardContext, "virtual_engine")
     assumes(ForwardContext, "attn_metadata")
 
 

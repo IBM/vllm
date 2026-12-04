@@ -1,136 +1,190 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from enum import Enum
 from fnmatch import fnmatch
-from typing import TYPE_CHECKING, Any, Optional
+from typing import Any, cast
 
 import torch
-from torch.nn import Module
-from torch.nn.parameter import Parameter
 
 import vllm.envs as envs
-import vllm.model_executor.layers.fused_moe.modular_kernel as mk
-from vllm._custom_ops import cutlass_scaled_fp4_mm, scaled_fp4_quant
-from vllm.attention.layer import Attention
+from vllm.config import get_current_vllm_config_or_none
+from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
 from vllm.logger import init_logger
-from vllm.model_executor.layers.fused_moe.config import (
+from vllm.model_executor.kernels.linear import (
+    init_fp8_linear_kernel,
+    init_mxfp8_linear_kernel,
+    init_nvfp4_linear_kernel,
+)
+from vllm.model_executor.kernels.linear.scaled_mm import (
+    CutlassFP8ScaledMMLinearKernel,
+)
+from vllm.model_executor.kernels.linear.scaled_mm.cutlass import (
+    CutlassFp8BlockScaledMMKernel,
+)
+from vllm.model_executor.layers.attention import Attention, MLAAttention
+from vllm.model_executor.layers.fused_moe import (
     FusedMoEConfig,
-    FusedMoEQuantConfig,
-)
-from vllm.model_executor.layers.fused_moe.layer import (
-    FusedMoE,
     FusedMoEMethodBase,
+    FusedMoEQuantConfig,
     FusedMoeWeightScaleSupported,
+    RoutedExperts,
+    SharedExperts,
 )
+from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.fused_moe.oracle.fp8 import (
     Fp8MoeBackend,
     convert_to_fp8_moe_kernel_format,
     make_fp8_moe_kernel,
-    make_fp8_moe_kernel_for_mkm,
     make_fp8_moe_quant_config,
     select_fp8_moe_backend,
+)
+from vllm.model_executor.layers.fused_moe.oracle.mxfp8 import (
+    select_mxfp8_moe_backend,
 )
 from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
     NvFp4MoeBackend,
     convert_to_nvfp4_moe_kernel_format,
     is_global_sf_supported_for_nvfp4_backend,
     make_nvfp4_moe_kernel,
-    make_nvfp4_moe_kernel_for_mkm,
     make_nvfp4_moe_quant_config,
     select_nvfp4_moe_backend,
+)
+from vllm.model_executor.layers.fusion.quant_activation import (
+    expose_input_quant_key,
 )
 from vllm.model_executor.layers.linear import (
     LinearBase,
     LinearMethodBase,
     UnquantizedLinearMethod,
+    register_weight_loader_v2_supported_method,
 )
 from vllm.model_executor.layers.quantization import QuantizationMethods
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
 )
-from vllm.model_executor.layers.quantization.kernels.scaled_mm import (
-    init_fp8_linear_kernel,
-)
+from vllm.model_executor.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
-from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
-    build_flashinfer_fp4_cutlass_moe_prepare_finalize,
-    flashinfer_trtllm_fp4_moe,
-    flashinfer_trtllm_fp4_routed_moe,
-)
 from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
-    apply_fi_trtllm_fp8_per_tensor_moe,
-    build_flashinfer_fp8_cutlass_moe_prepare_finalize,
+    trtllm_nvfp4_hidden_alignment,
 )
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
-    W8A8BlockFp8LinearOp,
+    FP8_SCALE_SENTINEL,
     process_fp8_input_tensor_strategy_moe,
+    process_fp8_weight_channel_strategy,
     process_fp8_weight_tensor_strategy_moe,
 )
-from vllm.model_executor.layers.quantization.utils.marlin_utils import (
-    get_marlin_input_dtype,
+from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+    MXFP8_BLOCK_SIZE,
+    MXFP8_SCALE_DTYPE,
+    MXFP8_VALUE_DTYPE,
+    dequant_mxfp8_to_bf16,
 )
-from vllm.model_executor.layers.quantization.utils.marlin_utils_fp4 import (
-    apply_fp4_marlin_linear,
-    is_fp4_marlin_supported,
-    prepare_fp4_layer_for_marlin,
+from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
+    dequantize_nvfp4_moe_weights,
+)
+from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
+    CSF_SCALE_ENCODINGS,
+    csf_weights_transform,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
-    GroupShape,
-    cutlass_fp4_supported,
+    FP4_DTYPE,
+    QuantKey,
     is_layer_skipped,
+    kFp8Dynamic128Sym,
     kFp8DynamicTokenSym,
+    kFp8Static128BlockSym,
     kFp8StaticTensorSym,
     kFp8StaticTokenSym,
+    kMxfp8Dynamic,
+    kMxfp8Static,
     kNvfp4Dynamic,
+    kNvfp4DynamicToken,
     kNvfp4Static,
-    swizzle_blockscale,
 )
 from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
-    cutlass_block_fp8_supported,
+    normalize_e4m3fn_to_e4m3fnuz,
     requantize_with_max_scale,
 )
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    ParallelLMHead,
+    VocabParallelEmbedding,
+)
+from vllm.model_executor.models.utils import WeightsMapper
 from vllm.model_executor.parameter import (
     BlockQuantScaleParameter,
     ChannelQuantScaleParameter,
     ModelWeightParameter,
     PerTensorScaleParameter,
 )
-from vllm.model_executor.utils import replace_parameter
-from vllm.utils.flashinfer import (
-    flashinfer_scaled_fp4_mm,
-    has_flashinfer,
+from vllm.model_executor.utils import (
+    is_weights_pre_processed,
+    refill_derived,
+    replace_parameter,
+    retire_parameter,
+    set_weight_attrs,
 )
-
-if TYPE_CHECKING:
-    from vllm.model_executor.models.utils import WeightsMapper
+from vllm.platforms import current_platform
+from vllm.utils.b12x import B12X_BLOCK_CODECS
+from vllm.utils.math_utils import cdiv
 
 logger = init_logger(__name__)
 
-QUANT_ALGOS = [
-    # FP8 (per-tensor weight + optional static activation scale).
-    "FP8",
+# ``FP8_PB_WO`` is ModelOpt's canonical 2D block-FP8 name. Early composed
+# Qwen3.8-Flash-Next checkpoints used ``FP8_BLOCK_SCALES`` for the same tensor
+# layout, so retain it as a checkpoint-compatibility alias.
+_BLOCK_FP8_MOE_ALGOS = ("FP8_PB_WO", "FP8_BLOCK_SCALES")
+
+# Single source of truth for the ModelOpt linear algos.
+#
+# Each entry is (owning config's name, mixed-precision sub-config attribute).
+# ``resolve`` turns the algo into a QuantSpec; this table only records which
+# config object holds the checkpoint parameters resolve may read -- today just
+# group_size, and only for the NVFP4 family.
+#
+# To add a format: one row here plus one row in resolve(). Every consumer below
+# is derived, so nothing else needs editing.
+LINEAR_ALGOS: dict[str, tuple[str, str]] = {
+    # FP8 per-tensor weight + optional static activation scale.
+    "FP8": ("modelopt", "fp8_config"),
     # FP8 per-channel weight scale + per-token activation scale.
-    "FP8_PER_CHANNEL_PER_TOKEN",
-    # FP8 per-block weight-only (ModelOpt may emit this as lowercase).
-    "FP8_PB_WO",
-    # FP4
-    "NVFP4",
-]
-KV_CACHE_QUANT_ALGOS = ["FP8"]
+    "FP8_PER_CHANNEL_PER_TOKEN": ("modelopt", "fp8_config"),
+    # FP8 128x128 per-block weight (ModelOpt may emit this lowercase).
+    "FP8_PB_WO": ("modelopt", "fp8_config"),
+    # NVFP4 W4A4: 4-bit float weights AND 4-bit float activations.
+    "NVFP4": ("modelopt_fp4", "nvfp4_config"),
+    # W4A16 NVFP4: 4-bit float weights, fp16/bf16 activations.
+    "W4A16_NVFP4": ("modelopt_fp4", "w4a16_nvfp4_config"),
+    # MXFP8: e4m3 weights with per-32-block e8m0 scales.
+    "MXFP8": ("modelopt_mxfp8", "mxfp8_config"),
+}
+
+# MIXED_PRECISION is not a linear algo; it selects a per-layer algo from the
+# table above.
+QUANT_ALGOS = [*LINEAR_ALGOS, "MIXED_PRECISION"]
 
 
-class ModelOptFp8KVCacheMethod(BaseKVCacheMethod):
-    """
-    Supports loading kv-cache scaling factors from FP8 checkpoints.
-    """
+def algos_owned_by(config_name: str) -> tuple[str, ...]:
+    """The linear algos a given config accepts, for its quant_algo validation."""
+    return tuple(a for a, (owner, _) in LINEAR_ALGOS.items() if owner == config_name)
+
+
+class ModelOptKVCacheMethod(BaseKVCacheMethod):
+    """Supports loading kv-cache scaling factors from FP8 or NVFP4 checkpoints."""
 
     def __init__(self, quant_config: "ModelOptQuantConfigBase"):
         super().__init__(quant_config)
 
 
 class ModelOptQuantConfigBase(QuantizationConfig):
-    LinearMethodCls: type = LinearMethodBase
+    # ModelOpt quant-algo string, set by each subclass. Fed to resolve() to
+    # build the QuantSpec for the generic ModelOptLinearMethod. The mixed
+    # config resolves the algo per-prefix instead and does not set this.
+    quant_method: str
+
     FusedMoEMethodCls: type = FusedMoEMethodBase
     KVCacheMethodCls: type = BaseKVCacheMethod
 
@@ -142,8 +196,7 @@ class ModelOptQuantConfigBase(QuantizationConfig):
         self.exclude_modules: list[str] = exclude_modules
 
     def is_layer_excluded(self, prefix: str) -> bool:
-        """
-        Check if a layer should be excluded from quantization.
+        """Check if a layer should be excluded from quantization.
 
         Handles both exact matching (for fused layers) and ModelOpt wildcard matching.
 
@@ -157,7 +210,7 @@ class ModelOptQuantConfigBase(QuantizationConfig):
             return True
 
         # TODO: This special hard coded logic is not needed for quantized checkpoints
-        # generated by ModelOpt >= 0.39.0 where they are handled natually by the
+        # generated by ModelOpt >= 0.39.0 where they are handled naturally by the
         # exclude_modules config. But need to keep them for loading quantized
         # checkpoints generated by older versions. Then check substring matching
         # for patterns not caught by exact match
@@ -181,42 +234,40 @@ class ModelOptQuantConfigBase(QuantizationConfig):
 
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
-    ) -> Optional["QuantizeMethodBase"]:
+    ) -> "QuantizeMethodBase | None":
         # handle kv-cache first so we can focus only on weight quantization thereafter
-        if isinstance(layer, Attention):
+        if isinstance(layer, (Attention, MLAAttention)):
             return self.KVCacheMethodCls(self)
 
         # handle exclusion
         if self.is_layer_excluded(prefix):
-            if isinstance(layer, LinearBase):
+            if isinstance(layer, (LinearBase, ParallelLMHead)):
                 return UnquantizedLinearMethod()
             return None
 
         # TODO: This special hard coded logic is not needed for quantized checkpoints
-        # generated by ModelOpt >= 0.39.0 where they are handled natually by the
+        # generated by ModelOpt >= 0.39.0 where they are handled naturally by the
         # exclude_modules config. But need to keep them for loading quantized
         # checkpoints generated by older versions. Then check substring matching
         # for patterns not caught by exact match
-        if "vision_tower" in prefix or "vision_model" in prefix:
+        if (
+            "vision_tower" in prefix
+            or "vision_model" in prefix
+            or "vit_large_projector" in prefix
+        ):
             return UnquantizedLinearMethod()
 
         # now, the layer is quantized, handle it here
-        if isinstance(layer, LinearBase):
-            quant_method = self.LinearMethodCls(self)
-            if getattr(quant_method, "backend", "") == "marlin":
-                quant_method.marlin_input_dtype = get_marlin_input_dtype(prefix)
-            return quant_method
-        elif isinstance(layer, FusedMoE):
-            quant_method = self.FusedMoEMethodCls(
+        if isinstance(layer, (LinearBase, ParallelLMHead)):
+            return build_linear_method(self, self.quant_method, prefix)
+        elif isinstance(layer, RoutedExperts):
+            return self.FusedMoEMethodCls(
                 quant_config=self, moe_config=layer.moe_config
             )
-            if getattr(quant_method, "backend", "") == "marlin":
-                quant_method.marlin_input_dtype = get_marlin_input_dtype(prefix)
-            return quant_method
 
         return None
 
-    def apply_vllm_mapper(self, hf_to_vllm_mapper: "WeightsMapper"):
+    def apply_vllm_mapper(self, hf_to_vllm_mapper: WeightsMapper):
         if len(self.exclude_modules) > 0:
             # This is a workaround for the weights remapping issue:
             # https://github.com/vllm-project/vllm/issues/28072
@@ -236,6 +287,26 @@ class ModelOptQuantConfigBase(QuantizationConfig):
                     new_exclude_modules.append(exclude)
 
             self.exclude_modules = hf_to_vllm_mapper.apply_list(new_exclude_modules)
+
+    @staticmethod
+    def _extract_modelopt_quant_algo(
+        hf_quant_cfg: dict[str, Any] | None,
+    ) -> str | None:
+        """Extract upper-cased quant_algo from a modelopt config.
+
+        Returns the quant_algo string (upper-cased), or None if the config
+        is not a modelopt config.
+        """
+        if hf_quant_cfg is None:
+            return None
+        if not hf_quant_cfg.get("quant_method", "").lower().startswith("modelopt"):
+            return None
+        if "quantization" in hf_quant_cfg:
+            quant_config = hf_quant_cfg["quantization"]
+            if isinstance(quant_config, dict):
+                return str(quant_config.get("quant_algo", "")).upper()
+            return None
+        return str(hf_quant_cfg.get("quant_algo", "")).upper()
 
     @staticmethod
     def get_config_filenames() -> list[str]:
@@ -274,12 +345,22 @@ class ModelOptQuantConfigBase(QuantizationConfig):
             # "exclude_modules" is the key in the legacy hf_quant_config.json
             exclude_modules = quant_config.get("exclude_modules", [])
         else:
-            # Compressed-tensors style format:
+            # Compressed-tensors style format (config.json quantization_config):
             # {"quant_algo": "...", "quant_method": "modelopt"}
             quant_method = config.get("quant_algo")
-            kv_cache_quant_method = config.get("kv_cache_quant_algo")
-            # "ignore" is the key in config.json
-            exclude_modules = config.get("ignore", [])
+
+            # "kv_cache_scheme" (a dict) instead of "kv_cache_quant_algo" (a string).
+            kv_cache_scheme = config.get("kv_cache_scheme")
+            if isinstance(kv_cache_scheme, dict) and (
+                kv_cache_scheme.get("type") == "float"
+                and kv_cache_scheme.get("num_bits") == 8
+            ):
+                kv_cache_quant_method = "FP8"
+            else:
+                kv_cache_quant_method = None
+
+            # ModelOpt checkpoints use either key across export versions.
+            exclude_modules = config.get("ignore", config.get("exclude_modules", []))
             group_size_raw = config.get("group_size")
 
         if not quant_method:
@@ -346,26 +427,21 @@ class ModelOptFp8Config(ModelOptQuantConfigBase):
         self.quant_method = quant_method
         self.is_checkpoint_fp8_serialized = is_checkpoint_fp8_serialized
         self.kv_cache_quant_method = kv_cache_quant_method
-        if is_checkpoint_fp8_serialized:
-            logger.warning(
-                "Detected ModelOpt fp8 checkpoint (quant_algo=%s). Please note "
-                "that the format is experimental and could change.",
-                quant_method,
-            )
 
-        # Select LinearMethod implementation based on quant_algo.
-        if self.quant_method == "FP8":
-            self.LinearMethodCls = ModelOptFp8LinearMethod
-        elif self.quant_method == "FP8_PER_CHANNEL_PER_TOKEN":
-            self.LinearMethodCls = ModelOptFp8PcPtLinearMethod
-        elif self.quant_method == "FP8_PB_WO":
-            self.LinearMethodCls = ModelOptFp8PbWoLinearMethod
-        else:
+        # Validate the quant_algo; resolve() maps it to a QuantSpec at dispatch.
+        supported = algos_owned_by("modelopt")
+        if self.quant_method not in supported:
             raise ValueError(
                 "Unsupported ModelOpt FP8 quant_algo for vLLM: "
-                f"{self.quant_method}. Supported: FP8 / "
-                "FP8_PER_CHANNEL_PER_TOKEN / FP8_PB_WO."
+                f"{self.quant_method}. Supported: {' / '.join(supported)}."
             )
+
+    def has_blocked_weights(self) -> bool:
+        # Gates "+quant_fp8" in VllmConfig. FP8_PB_WO runs the block-scaled
+        # kernels, whose DeepGEMM path needs UE8M0-packed group scales; without
+        # the op enabled QuantFP8 falls back to forward_native, which emits
+        # unpacked fp32 scales and the GEMM fails to launch.
+        return self.quant_method == "FP8_PB_WO"
 
     def get_name(self) -> QuantizationMethods:
         return "modelopt"
@@ -375,38 +451,15 @@ class ModelOptFp8Config(ModelOptQuantConfigBase):
 
     @classmethod
     def get_min_capability(cls) -> int:
-        return 89
+        return 80
 
     @classmethod
     def override_quantization_method(
-        cls, hf_quant_cfg, user_quant
+        cls, hf_quant_cfg, user_quant, hf_config=None
     ) -> QuantizationMethods | None:
-        """Detect if this ModelOpt config should be used based on
-        quantization config."""
-
-        if hf_quant_cfg is None:
-            return None
-
-        # Use the community standard 'quant_method'
-        quant_method = hf_quant_cfg.get("quant_method", "").lower()
-
-        # Only proceed if the method is explicitly "modelopt"
-        if quant_method != "modelopt":
-            return None
-
-        # Look for ModelOpt-specific config structure
-        if "quantization" in hf_quant_cfg:
-            quant_config = hf_quant_cfg["quantization"]
-            if isinstance(quant_config, dict):
-                quant_algo = str(quant_config.get("quant_algo", ""))
-                if "FP8" in quant_algo.upper():
-                    return "modelopt"
-        else:
-            # Check for compressed-tensors style config with specific quant_algo
-            quant_algo = str(hf_quant_cfg.get("quant_algo", ""))
-            if "FP8" in quant_algo.upper():
-                return "modelopt"
-
+        algo = cls._extract_modelopt_quant_algo(hf_quant_cfg)
+        if algo is not None and algo == "FP8":
+            return "modelopt"
         return None
 
     @classmethod
@@ -429,295 +482,14 @@ class ModelOptFp8Config(ModelOptQuantConfigBase):
         )
 
 
-class ModelOptFp8LinearMethod(LinearMethodBase):
-    """Linear method for Model Optimizer static quantization.
-    Supports loading FP8 checkpoints with static weight scale and
-    activation scale. Future support might be added for dynamic
-    scales.
-
-    Limitations:
-    1. Only support per-tensor quantization due to torch._scaled_mm support.
-    2. Only support float8_e4m3fn datatype
-        Args: quant_config: The ModelOpt quantization config.
-    """
-
-    def __init__(self, quant_config: ModelOptFp8Config) -> None:
-        self.quant_config = quant_config
-        self.fp8_linear = init_fp8_linear_kernel(
-            activation_quant_key=kFp8StaticTensorSym,
-            weight_quant_key=kFp8StaticTensorSym,
-            out_dtype=torch.get_default_dtype(),
-            module_name=self.__class__.__name__,
-        )
-
-    def create_weights(
-        self,
-        layer: torch.nn.Module,
-        input_size_per_partition: int,
-        output_partition_sizes: list[int],
-        input_size: int,
-        output_size: int,
-        params_dtype: torch.dtype,
-        **extra_weight_attrs,
-    ):
-        del input_size, output_size
-        output_size_per_partition = sum(output_partition_sizes)
-        weight_loader = extra_weight_attrs.get("weight_loader")
-        layer.logical_widths = output_partition_sizes
-        layer.input_size_per_partition = input_size_per_partition
-        layer.output_size_per_partition = output_size_per_partition
-        weight_dtype = (
-            torch.float8_e4m3fn
-            if self.quant_config.is_checkpoint_fp8_serialized
-            else params_dtype
-        )
-        weight = ModelWeightParameter(
-            data=torch.empty(
-                output_size_per_partition, input_size_per_partition, dtype=weight_dtype
-            ),
-            input_dim=1,
-            output_dim=0,
-            weight_loader=weight_loader,
-        )
-        layer.register_parameter("weight", weight)
-
-        if self.quant_config.is_checkpoint_fp8_serialized:
-            # WEIGHT SCALE
-            weight_scale = PerTensorScaleParameter(
-                data=torch.empty(len(output_partition_sizes), dtype=torch.float32),
-                weight_loader=weight_loader,
-            )
-            weight_scale[:] = torch.finfo(torch.float32).min
-            layer.register_parameter("weight_scale", weight_scale)
-            # INPUT SCALE
-            scale = PerTensorScaleParameter(
-                data=torch.empty(len(output_partition_sizes), dtype=torch.float32),
-                weight_loader=weight_loader,
-            )
-
-            scale[:] = torch.finfo(torch.float32).min
-            layer.register_parameter("input_scale", scale)
-
-    def process_weights_after_loading(self, layer: Module) -> None:
-        weight = layer.weight
-        max_w_scale = layer.weight_scale.max()
-        if not (layer.weight_scale == layer.weight_scale[0]).all():
-            max_w_scale, weight = requantize_with_max_scale(
-                layer.weight, layer.weight_scale, layer.logical_widths
-            )
-        layer.weight = Parameter(weight.t(), requires_grad=False)
-        layer.weight_scale = Parameter(max_w_scale, requires_grad=False)
-        layer.input_scale = Parameter(layer.input_scale.max(), requires_grad=False)
-
-    def apply(
-        self,
-        layer: torch.nn.Module,
-        x: torch.Tensor,
-        bias: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        return self.fp8_linear.apply_weights(layer, x, bias)
-
-
-class ModelOptFp8PcPtLinearMethod(LinearMethodBase):
-    """Linear method for ModelOpt FP8_PER_CHANNEL_PER_TOKEN checkpoints.
-
-    Expected checkpoint structure (per Linear):
-    - weight: fp8-e4m3fn, shape [out, in]
-    - weight_scale: fp32, shape [out] (per-output-channel)
-    - no input_scale (activations are dynamically quantized per-token)
-    """
-
-    def __init__(self, quant_config: ModelOptFp8Config) -> None:
-        self.quant_config = quant_config
-        self.fp8_linear = init_fp8_linear_kernel(
-            activation_quant_key=kFp8DynamicTokenSym,
-            weight_quant_key=kFp8StaticTokenSym,
-            out_dtype=torch.get_default_dtype(),
-            module_name=self.__class__.__name__,
-        )
-
-    def create_weights(
-        self,
-        layer: torch.nn.Module,
-        input_size_per_partition: int,
-        output_partition_sizes: list[int],
-        input_size: int,
-        output_size: int,
-        params_dtype: torch.dtype,
-        **extra_weight_attrs,
-    ):
-        del input_size, output_size
-
-        if not self.quant_config.is_checkpoint_fp8_serialized:
-            raise ValueError(
-                "FP8_PER_CHANNEL_PER_TOKEN currently only supports "
-                "FP8-serialized checkpoints."
-            )
-
-        output_size_per_partition = sum(output_partition_sizes)
-        weight_loader = extra_weight_attrs.get("weight_loader")
-        layer.logical_widths = output_partition_sizes
-        layer.input_size_per_partition = input_size_per_partition
-        layer.output_size_per_partition = output_size_per_partition
-
-        weight = ModelWeightParameter(
-            data=torch.empty(
-                output_size_per_partition,
-                input_size_per_partition,
-                dtype=torch.float8_e4m3fn,
-            ),
-            input_dim=1,
-            output_dim=0,
-            weight_loader=weight_loader,
-        )
-        layer.register_parameter("weight", weight)
-
-        weight_scale = ChannelQuantScaleParameter(
-            data=torch.empty(output_size_per_partition, dtype=torch.float32),
-            output_dim=0,
-            weight_loader=weight_loader,
-        )
-        weight_scale[:] = torch.finfo(torch.float32).min
-        layer.register_parameter("weight_scale", weight_scale)
-
-    def process_weights_after_loading(self, layer: Module) -> None:
-        layer.weight = Parameter(layer.weight.t(), requires_grad=False)
-        layer.weight_scale = Parameter(layer.weight_scale.data, requires_grad=False)
-
-    def apply(
-        self,
-        layer: torch.nn.Module,
-        x: torch.Tensor,
-        bias: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        return self.fp8_linear.apply_weights(layer, x, bias)
-
-
-class ModelOptFp8PbWoLinearMethod(LinearMethodBase):
-    """Linear method for ModelOpt FP8_PB_WO checkpoints.
-
-    ModelOpt exports `weight_scale` as a 4D tensor:
-      [out_blk, 1, in_blk, 1]
-    where block size is typically 128 for both dims.
-
-    vLLM executes it as FP8 GEMM with *dynamic per-token* activation quant.
-    """
-
-    _WEIGHT_BLOCK_SIZE: tuple[int, int] = (128, 128)
-
-    def __init__(self, quant_config: ModelOptFp8Config) -> None:
-        self.quant_config = quant_config
-        block_n, block_k = self._WEIGHT_BLOCK_SIZE
-        self.weight_block_size = list(self._WEIGHT_BLOCK_SIZE)
-        self.w8a8_block_fp8_linear = W8A8BlockFp8LinearOp(
-            weight_group_shape=GroupShape(block_n, block_k),
-            act_quant_group_shape=GroupShape(1, block_k),
-            cutlass_block_fp8_supported=cutlass_block_fp8_supported(),
-            use_aiter_and_is_supported=False,
-        )
-
-    def create_weights(
-        self,
-        layer: torch.nn.Module,
-        input_size_per_partition: int,
-        output_partition_sizes: list[int],
-        input_size: int,
-        output_size: int,
-        params_dtype: torch.dtype,
-        **extra_weight_attrs,
-    ):
-        del input_size, output_size
-
-        if not self.quant_config.is_checkpoint_fp8_serialized:
-            raise ValueError(
-                "FP8_PB_WO currently only supports FP8-serialized checkpoints."
-            )
-
-        output_size_per_partition = sum(output_partition_sizes)
-        weight_loader = extra_weight_attrs.get("weight_loader")
-        layer.logical_widths = output_partition_sizes
-        layer.input_size_per_partition = input_size_per_partition
-        layer.output_size_per_partition = output_size_per_partition
-
-        # Expose block size so the v2 weight loaders can translate offsets from
-        # element-space -> block-space for BlockQuantScaleParameter.
-        layer.weight_block_size = self.weight_block_size
-
-        weight = ModelWeightParameter(
-            data=torch.empty(
-                output_size_per_partition,
-                input_size_per_partition,
-                dtype=torch.float8_e4m3fn,
-            ),
-            input_dim=1,
-            output_dim=0,
-            weight_loader=weight_loader,
-        )
-        layer.register_parameter("weight", weight)
-
-        block_n, block_k = self._WEIGHT_BLOCK_SIZE
-        if output_size_per_partition % block_n != 0:
-            raise ValueError(
-                "ModelOpt FP8_PB_WO requires out_features divisible by "
-                f"{block_n}, got {output_size_per_partition}."
-            )
-        if input_size_per_partition % block_k != 0:
-            raise ValueError(
-                "ModelOpt FP8_PB_WO requires in_features divisible by "
-                f"{block_k}, got {input_size_per_partition}."
-            )
-
-        out_blks = output_size_per_partition // block_n
-        in_blks = input_size_per_partition // block_k
-
-        # Match ModelOpt's exported shape so weight loading works without a
-        # custom loader: [out_blk, 1, in_blk, 1]
-        weight_scale = BlockQuantScaleParameter(
-            data=torch.empty((out_blks, 1, in_blks, 1), dtype=torch.float32),
-            input_dim=2,
-            output_dim=0,
-            weight_loader=weight_loader,
-        )
-        weight_scale[:] = torch.finfo(torch.float32).min
-        layer.register_parameter("weight_scale", weight_scale)
-
-    def process_weights_after_loading(self, layer: Module) -> None:
-        # Keep weight in [out, in] layout for W8A8BlockFp8LinearOp.
-        layer.weight = Parameter(layer.weight.data, requires_grad=False)
-
-        scale = layer.weight_scale
-        if scale.dim() == 4:
-            # [out_blk, 1, in_blk, 1] -> [out_blk, in_blk]
-            scale = scale.squeeze(1).squeeze(-1)
-        elif scale.dim() != 2:
-            raise ValueError(
-                "Unexpected ModelOpt FP8_PB_WO weight_scale shape: "
-                f"{tuple(scale.shape)}."
-            )
-
-        layer.weight_scale = Parameter(scale.contiguous(), requires_grad=False)
-
-    def apply(
-        self,
-        layer: torch.nn.Module,
-        x: torch.Tensor,
-        bias: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        return self.w8a8_block_fp8_linear.apply(
-            input=x,
-            weight=layer.weight,
-            weight_scale=layer.weight_scale,
-            input_scale=None,
-            bias=bias,
-        )
-
-
 class ModelOptFp8MoEMethod(FusedMoEMethodBase):
     """MoE method for ModelOpt FP8.
     Supports loading FP8 checkpoints with static weight scale and
     activation scale.
+
     Args:
         quant_config: The ModelOpt quantization config.
+
     """
 
     def __init__(
@@ -736,52 +508,9 @@ class ModelOptFp8MoEMethod(FusedMoEMethodBase):
             activation_key=kFp8StaticTensorSym,
         )
 
-        # Delay creation of the kernel until after process-weights.
-        self.kernel: mk.FusedMoEModularKernel | None = None
-
-    @property
-    def topk_indices_dtype(self) -> torch.dtype | None:
-        if self.kernel is not None:
-            return self.kernel.prepare_finalize.topk_indices_dtype()
-        return None
-
-    def maybe_make_prepare_finalize(
-        self,
-        routing_tables: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
-    ) -> mk.FusedMoEPrepareAndFinalize | None:
-        # TRT LLM not supported with all2all yet.
-        if self.fp8_backend == Fp8MoeBackend.FLASHINFER_TRTLLM:
-            return None
-        elif self.fp8_backend == Fp8MoeBackend.FLASHINFER_CUTLASS:
-            # For no-EP case, don't use the MKM framework.
-            if not self.moe.moe_parallel_config.use_all2all_kernels:
-                return None
-
-            prepare_finalize = build_flashinfer_fp8_cutlass_moe_prepare_finalize(
-                self.moe,
-                use_deepseek_fp8_block_scale=False,
-            )
-            logger.debug_once("%s", prepare_finalize.__class__.__name__)
-            return prepare_finalize
-        return super().maybe_make_prepare_finalize(routing_tables)
-
-    def select_gemm_impl(
-        self,
-        prepare_finalize: mk.FusedMoEPrepareAndFinalize,
-        layer: torch.nn.Module,
-    ) -> mk.FusedMoEPermuteExpertsUnpermute:
-        assert self.moe_quant_config is not None
-        assert self.experts_cls is not None
-        return make_fp8_moe_kernel_for_mkm(
-            moe_config=self.moe,
-            quant_config=self.moe_quant_config,
-            experts_cls=self.experts_cls,
-            prepare_finalize=prepare_finalize,
-        )
-
     def create_weights(
         self,
-        layer: torch.nn.Module,
+        layer: RoutedExperts,
         num_experts: int,
         hidden_size: int,
         intermediate_size_per_partition: int,
@@ -860,7 +589,7 @@ class ModelOptFp8MoEMethod(FusedMoEMethodBase):
 
     def _setup_kernel(
         self,
-        layer: torch.nn.Module,
+        layer: RoutedExperts,
         w13: torch.Tensor,
         w2: torch.Tensor,
         w13_scale: torch.Tensor,
@@ -888,16 +617,17 @@ class ModelOptFp8MoEMethod(FusedMoEMethodBase):
 
         # Setup modular kernel.
         self.moe_quant_config = self.get_fused_moe_quant_config(layer)
-        if self.moe_quant_config:
-            assert self.experts_cls is not None
-            self.kernel, self.use_inplace = make_fp8_moe_kernel(
-                moe_quant_config=self.moe_quant_config,
-                moe_config=self.moe,
-                fp8_backend=self.fp8_backend,
-                experts_cls=self.experts_cls,
-            )
+        assert self.experts_cls is not None
+        self.moe_kernel = make_fp8_moe_kernel(
+            moe_quant_config=self.moe_quant_config,
+            moe_config=self.moe,
+            fp8_backend=self.fp8_backend,
+            experts_cls=self.experts_cls,
+            routing_tables=layer._expert_routing_tables(),
+        )
+        self.moe_kernel.fused_experts.keep_constants(layer)
 
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+    def process_weights_after_loading(self, layer: RoutedExperts) -> None:
         w13 = layer.w13_weight
         w2 = layer.w2_weight
         w13_scale = layer.w13_weight_scale
@@ -907,7 +637,9 @@ class ModelOptFp8MoEMethod(FusedMoEMethodBase):
 
         # Per tensor kernels require single activation scale. Use the max.
         w13_input_scale, w2_input_scale = process_fp8_input_tensor_strategy_moe(
-            w13_input_scale, w2_input_scale
+            w13_input_scale,
+            w2_input_scale,
+            layer.moe_config.moe_parallel_config.enable_eplb,
         )
         replace_parameter(layer, "w13_input_scale", w13_input_scale)
         replace_parameter(layer, "w2_input_scale", w2_input_scale)
@@ -928,9 +660,7 @@ class ModelOptFp8MoEMethod(FusedMoEMethodBase):
             layer, w13, w2, w13_scale, w2_scale, w13_input_scale, w2_input_scale
         )
 
-    def get_fused_moe_quant_config(
-        self, layer: torch.nn.Module
-    ) -> FusedMoEQuantConfig | None:
+    def get_fused_moe_quant_config(self, layer: RoutedExperts) -> FusedMoEQuantConfig:
         w1_scale = layer.w13_weight_scale
         w2_scale = layer.w2_weight_scale
         a1_scale = layer.w13_input_scale
@@ -942,77 +672,63 @@ class ModelOptFp8MoEMethod(FusedMoEMethodBase):
             w2_scale=w2_scale,
             a1_scale=a1_scale,
             a2_scale=a2_scale,
+            swiglu_limit=getattr(layer, "swiglu_limit", None),
+            layer=layer,
         )
-
-    @property
-    def is_monolithic(self) -> bool:
-        return self.fp8_backend == Fp8MoeBackend.FLASHINFER_TRTLLM
 
     def apply_monolithic(
         self,
-        layer: FusedMoE,
+        layer: RoutedExperts,
         x: torch.Tensor,
         router_logits: torch.Tensor,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        input_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         assert self.is_monolithic
-        assert self.fp8_backend == Fp8MoeBackend.FLASHINFER_TRTLLM
-        if layer.enable_eplb:
-            raise NotImplementedError(
-                "EPLB not supported for FlashInfer TRTLLM FP8 MoE Backend."
-            )
-        # TODO(rob): this validation should happen at kernel selection
-        # time in the oracle rather than here.
-        assert layer.activation == "silu", (
-            f"Expected 'silu' activation but got {layer.activation}"
-        )
-        assert not layer.renormalize
-        return apply_fi_trtllm_fp8_per_tensor_moe(
-            layer=layer,
-            hidden_states=x,
-            router_logits=router_logits,
-            routing_bias=layer.e_score_correction_bias,
+        assert self.moe_kernel is not None
+        return self.moe_kernel.apply_monolithic(
+            x,
+            layer.w13_weight,
+            layer.w2_weight,
+            router_logits,
+            activation=layer.activation,
             global_num_experts=layer.global_num_experts,
-            top_k=layer.top_k,
+            expert_map=layer.expert_map,
+            apply_router_weight_on_input=layer.apply_router_weight_on_input,
             num_expert_group=layer.num_expert_group,
             topk_group=layer.topk_group,
-            apply_router_weight_on_input=layer.apply_router_weight_on_input,
+            e_score_correction_bias=layer.e_score_correction_bias,
+            routed_scaling_factor=layer.routed_scaling_factor,
+            routing_sink=layer.routing_sink,
         )
 
     def apply(
         self,
-        layer: FusedMoE,
+        layer: RoutedExperts,
         x: torch.Tensor,
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        shared_experts: SharedExperts | None,
+        shared_experts_input: torch.Tensor | None,
+    ) -> torch.Tensor | UnfinalizedMoEOutput:
         assert not self.is_monolithic
-
-        # TODO(rob): this validation should happen at kernel selection
-        # time in the oracle rather than here.
-        if self.fp8_backend == Fp8MoeBackend.FLASHINFER_CUTLASS:
-            assert layer.activation in ("silu", "relu2_no_mul"), (
-                "Expected activation to be in ('silu', 'relu2_no_mul'),"
-                f"but got {layer.activation}"
-            )
-
-        assert self.kernel is not None
-        return self.kernel(
+        assert self.moe_kernel is not None
+        return self.moe_kernel.apply(
             x,
             layer.w13_weight,
             layer.w2_weight,
             topk_weights,
             topk_ids,
-            inplace=self.use_inplace,
             activation=layer.activation,
             global_num_experts=layer.global_num_experts,
             expert_map=layer.expert_map,
             apply_router_weight_on_input=layer.apply_router_weight_on_input,
+            shared_experts=shared_experts,
+            shared_experts_input=shared_experts_input,
         )
 
 
-ModelOptFp8Config.LinearMethodCls = ModelOptFp8LinearMethod
 ModelOptFp8Config.FusedMoEMethodCls = ModelOptFp8MoEMethod
-ModelOptFp8Config.KVCacheMethodCls = ModelOptFp8KVCacheMethod
+ModelOptFp8Config.KVCacheMethodCls = ModelOptKVCacheMethod
 
 
 class ModelOptNvFp4Config(ModelOptQuantConfigBase):
@@ -1020,24 +736,57 @@ class ModelOptNvFp4Config(ModelOptQuantConfigBase):
 
     def __init__(
         self,
-        is_checkpoint_nvfp4_serialized: bool,
-        kv_cache_quant_algo: str | None,
-        exclude_modules: list[str],
+        quant_method: str = "NVFP4",
+        is_checkpoint_nvfp4_serialized: bool = False,
+        kv_cache_quant_algo: str | None = None,
+        exclude_modules: list[str] | None = None,
         group_size: int = 16,
+        *,
+        quantization_args: QuantizationConfigArgs | None = None,
+        weight_scale_encoding: str | None = None,
     ) -> None:
+        if exclude_modules is None:
+            exclude_modules = []
         super().__init__(exclude_modules)
+        self.quant_method = quant_method
         self.is_checkpoint_nvfp4_serialized = is_checkpoint_nvfp4_serialized
-        if is_checkpoint_nvfp4_serialized:
-            logger.warning(
-                "Detected ModelOpt NVFP4 checkpoint. Please note that"
-                " the format is experimental and could change in future."
+        moe_spec = quantization_args.moe if quantization_args is not None else None
+        self.moe_activation_override: QuantKey | None = (
+            moe_spec.activation if moe_spec is not None else None
+        )
+        if weight_scale_encoding is not None and (
+            weight_scale_encoding not in CSF_SCALE_ENCODINGS
+        ):
+            raise ValueError(
+                f"unsupported weight_scale_encoding: {weight_scale_encoding}"
             )
-
+        # CSF weight_scale_encoding of the checkpoint's block scales, if any.
+        self.weight_scale_encoding = weight_scale_encoding
+        if is_checkpoint_nvfp4_serialized:
             self.group_size = group_size
             self.kv_cache_quant_algo = kv_cache_quant_algo
 
+        # Validate the quant_algo; resolve() maps it to a QuantSpec at dispatch.
+        # NVFP4       -> W4A4: cutlass NVFP4 GEMM with input quantization
+        # W4A16_NVFP4 -> W4A16: FP4 Marlin GEMM with bf16/fp16 activations
+        supported = algos_owned_by("modelopt_fp4")
+        if quant_method not in supported:
+            raise ValueError(
+                f"Unsupported ModelOpt NVFP4 quant_algo: {quant_method}. "
+                f"Supported: {' / '.join(supported)}."
+            )
+
     def get_name(self) -> QuantizationMethods:
         return "modelopt_fp4"
+
+    def get_checkpoint_weight_mapper(self) -> WeightsMapper:  # type: ignore[override]
+        """Pair CSF scale streams, on top of the usual name mappings."""
+        mapper = super().get_checkpoint_weight_mapper()
+        encoding = self.weight_scale_encoding
+        if encoding is None:
+            return mapper
+        transform = csf_weights_transform((encoding,))
+        return mapper | WeightsMapper(weights_transforms=[transform])
 
     def get_supported_act_dtypes(self) -> list[torch.dtype]:
         return [torch.bfloat16, torch.half, torch.float8_e4m3fn]
@@ -1048,34 +797,11 @@ class ModelOptNvFp4Config(ModelOptQuantConfigBase):
 
     @classmethod
     def override_quantization_method(
-        cls, hf_quant_cfg, user_quant
+        cls, hf_quant_cfg, user_quant, hf_config=None
     ) -> QuantizationMethods | None:
-        """Detect if this ModelOpt FP4 config should be used based on
-        quantization config."""
-        if hf_quant_cfg is None:
-            return None
-
-        # Use the community standard 'quant_method'
-        quant_method = hf_quant_cfg.get("quant_method", "").lower()
-
-        # Only proceed if the method is explicitly "modelopt"
-        if quant_method != "modelopt":
-            return None
-
-        # Look for ModelOpt-specific config structure
-        if "quantization" in hf_quant_cfg:
-            quant_config = hf_quant_cfg["quantization"]
-            if isinstance(quant_config, dict):
-                quant_algo = quant_config.get("quant_algo", "")
-                if "NVFP4" in quant_algo:
-                    return "modelopt_fp4"
-        else:
-            # Check for compressed-tensors style config with specific
-            # quant_algo field
-            quant_algo = hf_quant_cfg.get("quant_algo", "")
-            if isinstance(quant_algo, str) and "FP4" in quant_algo.upper():
-                return "modelopt_fp4"
-
+        algo = cls._extract_modelopt_quant_algo(hf_quant_cfg)
+        if algo is not None and ("NVFP4" in algo or "FP4" in algo):
+            return "modelopt_fp4"
         return None
 
     @classmethod
@@ -1091,8 +817,29 @@ class ModelOptNvFp4Config(ModelOptQuantConfigBase):
     ) -> "ModelOptNvFp4Config":
         is_checkpoint_nvfp4_serialized = "NVFP4" in quant_method
 
+        # A checkpoint can declare quant_algo "NVFP4" yet quantize weights
+        # only (input_activations is null in every config group). The W4A4
+        # MoE path then folds an uninitialized input_scale that was never
+        # loaded and can zero every expert, so route it through W4A16.
+        if quant_method == "NVFP4":
+            config_groups = original_config.get("config_groups")
+            if (
+                isinstance(config_groups, dict)
+                and config_groups
+                and all(
+                    isinstance(group, dict) and group.get("input_activations") is None
+                    for group in config_groups.values()
+                )
+            ):
+                quant_method = "W4A16_NVFP4"
+
         if group_size is None:
             group_size = 16  # Default value
+
+        weight_scale_encoding = original_config.get("weight_scale_encoding")
+        quantization = original_config.get("quantization")
+        if weight_scale_encoding is None and isinstance(quantization, dict):
+            weight_scale_encoding = quantization.get("weight_scale_encoding")
 
         # For FP4, these fields are required
         if is_checkpoint_nvfp4_serialized and "quantization" in original_config:
@@ -1109,242 +856,26 @@ class ModelOptNvFp4Config(ModelOptQuantConfigBase):
                 )
 
         return cls(
+            quant_method,
             is_checkpoint_nvfp4_serialized,
             kv_cache_quant_method,
             exclude_modules,
             group_size,
+            quantization_args=original_config.get("_online_quantization_args"),
+            weight_scale_encoding=weight_scale_encoding,
         )
-
-
-class ModelOptNvFp4LinearMethod(LinearMethodBase):
-    """Linear method for Model Optimizer NVFP4.
-    Supports loading NVFP4 checkpoints with the following structure:
-
-    input_scale: torch.float32, scalar ,
-    weight: NVFP4(represented as byte) Shape: [1, X, y/2]
-    weight_scale: FP8-E4M3, Shape: [X, Y], aka per block scale,
-    weight_scale_2: torch.float32, scalar,
-    Args: quant_config: The ModelOpt quantization config.
-    """
-
-    def __init__(self, quant_config: ModelOptNvFp4Config) -> None:
-        self.quant_config = quant_config
-        self.marlin_input_dtype = None
-
-        self.backend = "none"
-        if envs.VLLM_NVFP4_GEMM_BACKEND is None:
-            if has_flashinfer():
-                self.backend = "flashinfer-cutlass"
-            elif cutlass_fp4_supported():
-                self.backend = "cutlass"
-            elif is_fp4_marlin_supported():
-                self.backend = "marlin"
-        elif envs.VLLM_NVFP4_GEMM_BACKEND.startswith("flashinfer-"):
-            self.backend = envs.VLLM_NVFP4_GEMM_BACKEND
-            assert has_flashinfer(), f"FlashInfer is required for {self.backend}"
-        elif envs.VLLM_NVFP4_GEMM_BACKEND == "cutlass":
-            self.backend = "cutlass"
-            assert cutlass_fp4_supported(), f"Cutlass is required for {self.backend}"
-        elif envs.VLLM_NVFP4_GEMM_BACKEND == "marlin":
-            self.backend = "marlin"
-            assert is_fp4_marlin_supported(), f"Marlin is required for {self.backend}"
-
-        if self.backend == "none":
-            raise ValueError(
-                "No valid NVFP4 GEMM backend found. "
-                "Please check your platform capability."
-            )
-
-        logger.info_once(f"Using {self.backend} for NVFP4 GEMM")
-
-    def create_weights(
-        self,
-        layer: torch.nn.Module,
-        input_size_per_partition: int,
-        output_partition_sizes: list[int],
-        input_size: int,
-        output_size: int,
-        params_dtype: torch.dtype,
-        **extra_weight_attrs,
-    ):
-        del input_size, output_size
-        if not self.quant_config.is_checkpoint_nvfp4_serialized:
-            raise ValueError(
-                "NVFP4 quantization was selected, "
-                " dynamic quantization is not supported."
-            )
-        output_size_per_partition = sum(output_partition_sizes)
-        weight_loader = extra_weight_attrs.get("weight_loader")
-        layer.logical_widths = output_partition_sizes
-        layer.input_size_per_partition = input_size_per_partition
-        layer.output_size_per_partition = output_size_per_partition
-
-        if input_size_per_partition % 16 != 0:
-            raise ValueError(
-                "Unsupported model when in features size is not multiple of 16"
-            )
-        # The nvfp4 weight is still represented as
-        weight_dtype = (
-            torch.float8_e4m3fn
-            if self.quant_config.is_checkpoint_nvfp4_serialized
-            else params_dtype
-        )
-        # Weight
-        weight = ModelWeightParameter(
-            data=torch.empty(
-                # 2 fp4 items are packed in the input dimension
-                layer.output_size_per_partition,
-                layer.input_size_per_partition // 2,
-                dtype=torch.uint8,
-            ),
-            input_dim=1,
-            output_dim=0,
-            weight_loader=weight_loader,
-        )
-        layer.register_parameter("weight", weight)
-
-        # Input Weight Scale
-        input_scale = PerTensorScaleParameter(
-            data=torch.empty(len(output_partition_sizes), dtype=torch.float32),
-            weight_loader=weight_loader,
-        )
-        layer.register_parameter("input_scale", input_scale)
-
-        # Global Weight Scale
-        weight_scale_2 = PerTensorScaleParameter(
-            data=torch.empty(len(output_partition_sizes), dtype=torch.float32),
-            weight_loader=weight_loader,
-        )
-        layer.register_parameter("weight_scale_2", weight_scale_2)
-
-        # Per Block Weight Scale
-        weight_scale = ModelWeightParameter(
-            data=torch.empty(
-                output_size_per_partition,
-                input_size_per_partition // self.quant_config.group_size,
-                dtype=weight_dtype,
-            ),
-            input_dim=1,
-            output_dim=0,
-            weight_loader=weight_loader,
-        )
-
-        layer.register_parameter("weight_scale", weight_scale)
-
-    def process_weights_after_loading(self, layer: Module) -> None:
-        # global scales:
-        input_scale_2 = layer.input_scale.max().to(torch.float32)
-        layer.input_scale = Parameter(input_scale_2, requires_grad=False)
-
-        weight_scale_2 = layer.weight_scale_2.max().to(torch.float32)
-        layer.weight_scale_2 = Parameter(weight_scale_2, requires_grad=False)
-
-        layer.alpha = Parameter(
-            layer.input_scale * layer.weight_scale_2, requires_grad=False
-        )
-
-        # Calculate `1 / input_scale` so that we don't need to do so at runtime
-        layer.input_scale_inv = Parameter(
-            (1 / layer.input_scale).to(torch.float32), requires_grad=False
-        )
-
-        # Swizzle the weight blockscale.
-        # contracting dimension is input dimension
-        # block_size = 16;
-        assert layer.weight_scale.dtype == torch.float8_e4m3fn, (
-            "Weight Block scale must be represented as FP8-E4M3"
-        )
-
-        if self.backend == "marlin":
-            prepare_fp4_layer_for_marlin(layer)
-            del layer.alpha
-            del layer.input_scale
-        elif self.backend == "flashinfer-trtllm":
-            # FlashInfer TRTLLM FP4 GEMM requires a different weight layout.
-            # FlashInfer provides nvfp4_quantize to quantize + shuffle the
-            # layout but we use our own quantization so we have to call
-            # shuffles ourselves.
-            from flashinfer import shuffle_matrix_a, shuffle_matrix_sf_a
-
-            weight = layer.weight.data
-            weight_scale = layer.weight_scale.data
-
-            epilogue_tile_m = 128
-            weight = shuffle_matrix_a(weight.view(torch.uint8), epilogue_tile_m)
-            weight_scale = (
-                shuffle_matrix_sf_a(weight_scale.view(torch.uint8), epilogue_tile_m)
-                .reshape(weight_scale.shape)
-                .view(torch.float8_e4m3fn)
-            )
-
-            layer.weight_scale = Parameter(weight_scale, requires_grad=False)
-            layer.weight = Parameter(weight, requires_grad=False)
-        else:
-            swizzled_weight_scale = swizzle_blockscale(layer.weight_scale)
-            layer.weight_scale = Parameter(swizzled_weight_scale, requires_grad=False)
-            layer.weight = Parameter(layer.weight.data, requires_grad=False)
-
-    def apply(
-        self,
-        layer: torch.nn.Module,
-        x: torch.Tensor,
-        bias: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        if self.backend == "marlin":
-            return apply_fp4_marlin_linear(
-                input=x,
-                weight=layer.weight,
-                weight_scale=layer.weight_scale,
-                weight_scale_2=layer.weight_scale_2,
-                workspace=layer.workspace,
-                size_n=layer.output_size_per_partition,
-                size_k=layer.input_size_per_partition,
-                bias=bias,
-                input_dtype=self.marlin_input_dtype,
-            )
-
-        output_dtype = x.dtype
-        output_shape = [x.shape[0], layer.weight.shape[0]]
-
-        # quantize BF16 or FP16 to (FP4 and interleaved block scale)
-        x_fp4, x_blockscale = scaled_fp4_quant(
-            x, layer.input_scale_inv, is_sf_swizzled_layout=True, backend=self.backend
-        )
-
-        # validate dtypes of quantized input, input block scale,
-        # weight and weight_blockscale
-        assert x_fp4.dtype == torch.uint8
-        assert layer.weight.dtype == torch.uint8
-        assert x_blockscale.dtype == torch.float8_e4m3fn
-        assert layer.weight_scale.dtype == torch.float8_e4m3fn
-        assert layer.alpha.dtype == torch.float32
-
-        mm_args = (
-            x_fp4,
-            layer.weight,
-            x_blockscale,
-            layer.weight_scale,
-            layer.alpha,
-            output_dtype,
-        )
-        if self.backend.startswith("flashinfer-"):
-            backend_name = self.backend[len("flashinfer-") :]
-            out = flashinfer_scaled_fp4_mm(*mm_args, backend=backend_name)
-        else:
-            assert self.backend == "cutlass"
-            out = cutlass_scaled_fp4_mm(*mm_args)
-
-        if bias is not None:
-            out = out + bias
-        return out.view(*output_shape)
 
 
 class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
-    """
-    MoE Method for FP4 Quantization.
+    """MoE Method for FP4 Quantization.
+
     Args:
         quant_config: NVFP4 Quant Config
+
     """
+
+    supports_pre_processed_weights = True
+    accepts_quantized_input = True
 
     def __init__(
         self,
@@ -1353,68 +884,66 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
     ) -> None:
         super().__init__(moe_config)
         self.quant_config = quant_config
-        # Select experts implementation.
+        self.use_a16 = quant_config.quant_method == "W4A16_NVFP4"
+        # Whether the selected backend reads the activation input scales.
+        self.uses_input_scales = True
+        activation_key = None if self.use_a16 else kNvfp4Dynamic
+
+        if quant_config.moe_activation_override is not None:
+            if self.use_a16:
+                raise ValueError(
+                    "NVFP4 activation overrides require a W4A4 checkpoint."
+                )
+            activation_key = quant_config.moe_activation_override
+            if activation_key not in (kNvfp4Dynamic, kNvfp4DynamicToken):
+                raise ValueError(
+                    "Unsupported ModelOpt NVFP4 MoE activation override: "
+                    f"{activation_key}. Use quantization_config.moe.activation="
+                    "'nvfp4_per_token' or omit the override."
+                )
+        self.per_token_activation = activation_key == kNvfp4DynamicToken
+
         self.nvfp4_backend, self.experts_cls = select_nvfp4_moe_backend(
             config=self.moe,
             weight_key=kNvfp4Static,
-            activation_key=kNvfp4Dynamic,
+            activation_key=activation_key,
         )
-
-        # Delay creation of the kernel until after process-weights.
-        self.kernel: mk.FusedMoEModularKernel | None = None
+        if (
+            self.per_token_activation
+            and self.nvfp4_backend != NvFp4MoeBackend.FLASHINFER_TRTLLM
+        ):
+            raise ValueError(
+                "Per-token NVFP4 activation for pre-quantized weights "
+                "requires the FlashInfer TRTLLM MoE backend."
+            )
 
         self.use_global_sf = is_global_sf_supported_for_nvfp4_backend(
             self.nvfp4_backend
         )
 
-    @property
-    def topk_indices_dtype(self) -> torch.dtype | None:
-        if self.kernel is not None:
-            return self.kernel.prepare_finalize.topk_indices_dtype()
-        return None
-
-    def maybe_make_prepare_finalize(
-        self,
-        routing_tables: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
-    ) -> mk.FusedMoEPrepareAndFinalize | None:
-        if self.nvfp4_backend == NvFp4MoeBackend.FLASHINFER_TRTLLM:
-            return None
-        elif self.nvfp4_backend == NvFp4MoeBackend.FLASHINFER_CUTLASS:
-            # For no-EP case, don't use the MKM framework.
-            if not self.moe.moe_parallel_config.use_all2all_kernels:
-                return None
-            # For now, fp4 moe only works with the flashinfer dispatcher.
-            prepare_finalize = build_flashinfer_fp4_cutlass_moe_prepare_finalize(
-                self.moe
-            )
-            logger.debug_once("%s", prepare_finalize.__class__.__name__)
-            return prepare_finalize
-        else:
-            return super().maybe_make_prepare_finalize(routing_tables)
-
-    def select_gemm_impl(
-        self,
-        prepare_finalize: mk.FusedMoEPrepareAndFinalize,
-        layer: torch.nn.Module,
-    ) -> mk.FusedMoEPermuteExpertsUnpermute:
-        assert self.moe_quant_config is not None
-        assert self.experts_cls is not None
-        return make_nvfp4_moe_kernel_for_mkm(
-            moe_config=self.moe,
-            quant_config=self.moe_quant_config,
-            experts_cls=self.experts_cls,
-            prepare_finalize=prepare_finalize,
-        )
-
     def uses_weight_scale_2_pattern(self) -> bool:
-        """
-        FP4 variants use 'weight_scale_2' pattern for per-tensor weight scales.
-        """
+        """FP4 variants use 'weight_scale_2' pattern for per-tensor weight scales."""
         return True
+
+    def dequantize_weight(
+        self, layer: torch.nn.Module
+    ) -> Iterator[tuple[slice, torch.Tensor, torch.Tensor]]:
+        """Yield ``(experts, w13, w2)`` dequantized ModelOpt NVFP4 experts."""
+        return dequantize_nvfp4_moe_weights(
+            layer.w13_weight,
+            layer.w13_weight_scale,
+            layer.w13_weight_scale_2,
+            layer.w2_weight,
+            layer.w2_weight_scale,
+            layer.w2_weight_scale_2,
+            layer.params_dtype,
+            group_size=self.quant_config.group_size,
+            invert_global_scales=False,
+        )
 
     def create_weights(
         self,
-        layer: torch.nn.Module,
+        layer: RoutedExperts,
         num_experts: int,
         hidden_size: int,
         intermediate_size_per_partition: int,
@@ -1528,10 +1057,35 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
         )
         layer.register_parameter("w2_input_scale", w2_input_scale)
 
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        """
-        Convert NVFP4 MoE weights into kernel format and setup the kernel.
-        """
+        # Keep dummy scales positive and gate/up global scales identical.
+        for param, value in (
+            (w13_weight_scale, 1.0),
+            (w2_weight_scale, 1.0),
+            (w13_weight_scale_2, 1e-3),
+            (w2_weight_scale_2, 1e-3),
+            (w13_input_scale, 1e-2),
+            (w2_input_scale, 1e-2),
+        ):
+            set_weight_attrs(param, {"dummy_weight_value": value})
+
+    def process_weights_after_loading(self, layer: RoutedExperts) -> None:
+        """Convert NVFP4 MoE weights into kernel format and setup the kernel."""
+        if is_weights_pre_processed():
+            if self.nvfp4_backend not in (
+                NvFp4MoeBackend.FLASHINFER_TRTLLM,
+                NvFp4MoeBackend.VLLM_CUTLASS,
+            ):
+                raise RuntimeError(
+                    "pre-processed weights require FLASHINFER_TRTLLM or "
+                    f"VLLM_CUTLASS MoE backend, got {self.nvfp4_backend}"
+                )
+            self._restore_padded_moe_dims(layer)
+            self._build_moe_kernel(layer)
+            return
+
+        if self.per_token_activation:
+            layer.w13_input_scale.data.fill_(1.0)
+            layer.w2_input_scale.data.fill_(1.0)
 
         # Use a single gscale for w13.
         if self.moe.is_act_and_mul and not torch.allclose(
@@ -1564,146 +1118,1794 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
             w2_scale_2=layer.w2_weight_scale_2,
             a2_scale=layer.w2_input_scale,
             is_act_and_mul=self.moe.is_act_and_mul,
+            use_a16=self.use_a16,
+            trtllm_hidden_alignment=trtllm_nvfp4_hidden_alignment(
+                per_token_activation=self.per_token_activation,
+                is_act_and_mul=self.moe.is_act_and_mul,
+            ),
         )
 
         replace_parameter(layer, "w13_weight", w13)
         replace_parameter(layer, "w13_weight_scale", w13_scale)
         replace_parameter(layer, "w13_weight_scale_2", w13_scale_2)
-        replace_parameter(layer, "w13_input_scale", a13_scale)
         replace_parameter(layer, "w2_weight", w2)
         replace_parameter(layer, "w2_weight_scale", w2_scale)
         replace_parameter(layer, "w2_weight_scale_2", w2_scale_2)
-        replace_parameter(layer, "w2_input_scale", a2_scale)
+        # Weight-only backends (Marlin, Humming) return no input scales: the
+        # loaded ones keep their data, retired, and the kernel config gets None.
+        self.uses_input_scales = a13_scale is not None
+        if self.uses_input_scales:
+            replace_parameter(layer, "w13_input_scale", a13_scale)
+            replace_parameter(layer, "w2_input_scale", a2_scale)
+        else:
+            retire_parameter(layer, "w13_input_scale")
+            retire_parameter(layer, "w2_input_scale")
 
-        # Setup modular kernel for TP case and naive DP/EP case.
-        # In non-naive DP/EP case, we will create a ModularKernelMethod.
-        # TODO(rob): unify these so FP8MoEMethod owns the ModularKernel
-        # in both cases.
+        self._build_moe_kernel(layer)
+
+    def _build_moe_kernel(self, layer: RoutedExperts) -> None:
+        """Build the modular MoE kernel from the (already in-format) weights."""
         self.moe_quant_config = self.get_fused_moe_quant_config(layer)
-        if self.moe_quant_config and (
-            (not self.moe.moe_parallel_config.use_all2all_kernels)
-            or self.moe.moe_parallel_config.use_naive_all2all_kernels
-        ):
-            assert self.experts_cls is not None
-            self.kernel = make_nvfp4_moe_kernel(
-                moe_quant_config=self.moe_quant_config,
-                moe_config=self.moe,
-                experts_cls=self.experts_cls,
-            )
-
-    @property
-    def do_post_quant_allgather(self):
-        return self.nvfp4_backend == NvFp4MoeBackend.FLASHINFER_TRTLLM
-
-    def prepare_dp_allgather_tensor(
-        self,
-        layer: FusedMoE,
-        hidden_states: torch.Tensor,
-        router_logits: torch.Tensor,
-    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
-        """Optionally prepare extra tensors to carry through DP allgather/EP."""
-        if self.nvfp4_backend != NvFp4MoeBackend.FLASHINFER_TRTLLM:
-            raise RuntimeError(
-                "prepare_dp_allgather_tensor is only supported for "
-                "FlashInfer TRTLLM NVFP4 MoE backend."
-            )
-
-        import flashinfer
-
-        hidden_states_fp4, hidden_states_sf = flashinfer.fp4_quantize(
-            hidden_states,
-            layer.a1_gscale,
-            is_sf_swizzled_layout=False,
+        assert self.experts_cls is not None
+        self.moe_kernel = make_nvfp4_moe_kernel(
+            moe_quant_config=self.moe_quant_config,
+            moe_config=self.moe,
+            experts_cls=self.experts_cls,
+            backend=self.nvfp4_backend,
+            routing_tables=layer._expert_routing_tables(),
+            per_token_activation=self.per_token_activation,
         )
-        extra_tensors: list[torch.Tensor] = [hidden_states_sf]
-        return hidden_states_fp4, extra_tensors
+        self.moe_kernel.fused_experts.keep_constants(layer)
+        self.moe_kernel.fused_experts.process_weights_after_loading(layer)
 
-    def get_fused_moe_quant_config(
-        self, layer: torch.nn.Module
-    ) -> FusedMoEQuantConfig | None:
+    def _restore_padded_moe_dims(self, layer: RoutedExperts) -> None:
+        """Recover the padded ``moe_config`` dims from the exported weights."""
+        mc = layer.moe_config
+        padded_hidden = layer.w2_weight.shape[1]
+        if padded_hidden != mc.hidden_dim:
+            if mc.hidden_dim_unpadded is None:
+                mc.hidden_dim_unpadded = mc.hidden_dim
+            mc.hidden_dim = padded_hidden
+        mc.intermediate_size_per_partition = layer.w2_weight.shape[2] * 2
+
+    def get_fused_moe_quant_config(self, layer: RoutedExperts) -> FusedMoEQuantConfig:
         return make_nvfp4_moe_quant_config(
             backend=self.nvfp4_backend,
             w13_scale=layer.w13_weight_scale,
             w2_scale=layer.w2_weight_scale,
             w13_scale_2=layer.w13_weight_scale_2,
             w2_scale_2=layer.w2_weight_scale_2,
-            a13_scale=layer.w13_input_scale,
-            a2_scale=layer.w2_input_scale,
+            a13_scale=layer.w13_input_scale if self.uses_input_scales else None,
+            a2_scale=layer.w2_input_scale if self.uses_input_scales else None,
+            swiglu_limit=getattr(layer, "swiglu_limit", None),
+            swiglu_alpha=getattr(layer, "swiglu_alpha", None),
+            swiglu_beta=getattr(layer, "swiglu_beta", None),
+            layer=layer,
+            use_a16=self.use_a16,
         )
 
     @property
     def supports_eplb(self) -> bool:
         return True
 
-    @property
-    def is_monolithic(self) -> bool:
-        return (
-            self.nvfp4_backend == NvFp4MoeBackend.FLASHINFER_TRTLLM
-            and not self.moe.moe_parallel_config.enable_eplb
-        )
-
     def apply_monolithic(
         self,
-        layer: FusedMoE,
+        layer: RoutedExperts,
         x: torch.Tensor,
         router_logits: torch.Tensor,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        input_ids: torch.Tensor | None = None,
+        x_scale: torch.Tensor | None = None,
+    ) -> torch.Tensor | UnfinalizedMoEOutput:
         assert self.is_monolithic
-        assert (
-            self.nvfp4_backend == NvFp4MoeBackend.FLASHINFER_TRTLLM
-            and not layer.enable_eplb
-        )
-
-        return flashinfer_trtllm_fp4_moe(
-            layer=layer,
-            x=x,
-            router_logits=router_logits,
-            top_k=layer.top_k,
+        assert self.moe_kernel is not None
+        return self.moe_kernel.apply_monolithic(
+            x,
+            layer.w13_weight,
+            layer.w2_weight,
+            router_logits,
             activation=layer.activation,
             global_num_experts=layer.global_num_experts,
+            expert_map=layer.expert_map,
+            apply_router_weight_on_input=layer.apply_router_weight_on_input,
             num_expert_group=layer.num_expert_group,
             topk_group=layer.topk_group,
-            custom_routing_function=layer.custom_routing_function,
             e_score_correction_bias=layer.e_score_correction_bias,
+            routed_scaling_factor=layer.routed_scaling_factor,
+            routing_sink=layer.routing_sink,
+            a1q_scale=x_scale,
         )
 
     def apply(
         self,
-        layer: FusedMoE,
+        layer: RoutedExperts,
         x: torch.Tensor,
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        shared_experts: SharedExperts | None,
+        shared_experts_input: torch.Tensor | None,
+    ) -> torch.Tensor | UnfinalizedMoEOutput:
         assert not self.is_monolithic
+        assert self.moe_kernel is not None
+        return self.moe_kernel.apply(
+            x,
+            layer.w13_weight,
+            layer.w2_weight,
+            topk_weights,
+            topk_ids,
+            activation=layer.activation,
+            global_num_experts=layer.global_num_experts,
+            expert_map=layer.expert_map,
+            apply_router_weight_on_input=layer.apply_router_weight_on_input,
+            shared_experts=shared_experts,
+            shared_experts_input=shared_experts_input,
+        )
 
-        # EPLB path
-        if self.nvfp4_backend == NvFp4MoeBackend.FLASHINFER_TRTLLM:
-            assert layer.enable_eplb
-            return flashinfer_trtllm_fp4_routed_moe(
-                layer=layer,
-                x=x,
-                topk_ids=topk_ids,
-                topk_weights=topk_weights,
-                top_k=layer.top_k,
-                activation=layer.activation,
-                global_num_experts=layer.global_num_experts,
+
+ModelOptNvFp4Config.FusedMoEMethodCls = ModelOptNvFp4FusedMoE
+ModelOptNvFp4Config.KVCacheMethodCls = ModelOptKVCacheMethod
+
+
+class ModelOptMxFp8Config(ModelOptQuantConfigBase):
+    """Config class for ModelOpt MXFP8."""
+
+    def __init__(
+        self,
+        is_checkpoint_mxfp8_serialized: bool,
+        kv_cache_quant_algo: str | None,
+        exclude_modules: list[str],
+        moe_quant_algo: str | None = None,
+    ) -> None:
+        super().__init__(exclude_modules)
+        self.quant_method = "MXFP8"
+        self.is_checkpoint_mxfp8_serialized = is_checkpoint_mxfp8_serialized
+        # MiniMax-M3.1 checkpoints keep MXFP8 linears but store routed experts
+        # as compressed-tensors NVFP4 (`moe_quant_algo: NVFP4`).
+        self.moe_quant_algo = moe_quant_algo
+
+        if not is_checkpoint_mxfp8_serialized:
+            raise ValueError(
+                "MXFP8 quantization requires a serialized checkpoint. "
+                "Dynamic quantization is not supported."
+            )
+
+        self.kv_cache_quant_algo = kv_cache_quant_algo
+
+    def get_name(self) -> QuantizationMethods:
+        return "modelopt_mxfp8"
+
+    def get_supported_act_dtypes(self) -> list[torch.dtype]:
+        return [torch.bfloat16]
+
+    @classmethod
+    def get_min_capability(cls) -> int:
+        # Marlin kernel supports MXFP8 on SM80+
+        return 80
+
+    @classmethod
+    def override_quantization_method(
+        cls, hf_quant_cfg, user_quant, hf_config=None
+    ) -> QuantizationMethods | None:
+        algo = cls._extract_modelopt_quant_algo(hf_quant_cfg)
+        if algo is not None and "MXFP8" in algo:
+            return "modelopt_mxfp8"
+        return None
+
+    @classmethod
+    def from_config(cls, config: dict[str, Any]) -> "ModelOptMxFp8Config":
+        # MiniMax-style checkpoints tag `quant_method: "mxfp8"` + `ignored_layers`
+        # (same on-disk format as ModelOpt MXFP8); normalize to the ModelOpt
+        # schema and reuse the shared parser.
+        if "quantization" not in config and not config.get("quant_algo"):
+            moe_quant_algo = (config.get("moe_quant_algo") or "").upper() or None
+            if moe_quant_algo is not None and (
+                moe_quant_algo != "NVFP4"
+                or config.get("moe_quant_format") != "nvfp4-pack-quantized"
+                or config.get("group_size") != 16
+            ):
+                raise ValueError(
+                    "Unsupported MXFP8 checkpoint MoE quantization: "
+                    f"moe_quant_algo={config.get('moe_quant_algo')!r}, "
+                    f"moe_quant_format={config.get('moe_quant_format')!r}, "
+                    f"group_size={config.get('group_size')!r}."
+                )
+            config = {
+                "quant_method": "modelopt",
+                "quantization": {
+                    "quant_algo": "MXFP8",
+                    "kv_cache_quant_algo": config.get("kv_cache_quant_algo"),
+                    "exclude_modules": config.get("ignored_layers", []) or [],
+                    "moe_quant_algo": moe_quant_algo,
+                },
+            }
+        return cast("ModelOptMxFp8Config", super().from_config(config))
+
+    @classmethod
+    def _from_config(
+        cls,
+        *,
+        quant_method: str,
+        kv_cache_quant_method: str | None,
+        exclude_modules: list[str],
+        original_config: dict[str, Any],
+        **kwargs: Any,
+    ) -> "ModelOptMxFp8Config":
+        is_checkpoint_mxfp8_serialized = "MXFP8" in quant_method.upper()
+
+        # For MXFP8, validate required fields in the config
+        if is_checkpoint_mxfp8_serialized and "quantization" in original_config:
+            quant_config = original_config["quantization"]
+            required_fields = ["kv_cache_quant_algo", "exclude_modules"]
+            missing_fields = [
+                field for field in required_fields if field not in quant_config
+            ]
+            if missing_fields:
+                raise ValueError(
+                    f"MXFP8 quantization requires the following fields in "
+                    f"hf_quant_config.json: {missing_fields}"
+                )
+
+        return cls(
+            is_checkpoint_mxfp8_serialized,
+            kv_cache_quant_method,
+            exclude_modules,
+            moe_quant_algo=original_config.get("quantization", {}).get(
+                "moe_quant_algo"
+            ),
+        )
+
+    def routed_expert_weight_key(self) -> QuantKey:
+        """The weight format the routed experts are stored in.
+
+        MXFP8, or NVFP4 (``moe_quant_algo: NVFP4``).
+        """
+        if self.moe_quant_algo != "NVFP4":
+            return kMxfp8Static
+        return kNvfp4Static
+
+    def get_quant_method(
+        self, layer: torch.nn.Module, prefix: str
+    ) -> "QuantizeMethodBase | None":
+        if (
+            self.moe_quant_algo == "NVFP4"
+            and isinstance(layer, RoutedExperts)
+            and not self.is_layer_excluded(prefix)
+        ):
+            from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a4_nvfp4 import (  # noqa: E501
+                CompressedTensorsW4A4Nvfp4MoEMethod,
+            )
+
+            # Nothing in the checkpoint says how its FC1 input was
+            # quantized during QAT, so the model declares it.
+            return CompressedTensorsW4A4Nvfp4MoEMethod(
+                layer.moe_config,
+                layer_name=prefix,
+                activation_key=(layer.moe_config.qat_activation_key or kNvfp4Dynamic),
+            )
+        return super().get_quant_method(layer, prefix)
+
+
+class ModelOptMxFp8FusedMoE(FusedMoEMethodBase):
+    """FlashInfer TRTLLM MXFP8 block-scale MoE for ModelOpt checkpoints."""
+
+    def __init__(
+        self,
+        quant_config: ModelOptMxFp8Config,
+        moe_config: FusedMoEConfig,
+    ) -> None:
+        super().__init__(moe_config)
+        self.weight_block_size = [1, MXFP8_BLOCK_SIZE]
+        self.quant_config = quant_config
+        assert self.quant_config.is_checkpoint_mxfp8_serialized
+
+        self.mxfp8_backend, self.experts_cls = select_mxfp8_moe_backend(config=self.moe)
+
+    def create_weights(
+        self,
+        layer: RoutedExperts,
+        num_experts: int,
+        hidden_size: int,
+        intermediate_size_per_partition: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs,
+    ):
+        assert layer.intermediate_size_per_partition == intermediate_size_per_partition
+        assert layer.hidden_size == hidden_size
+        layer.orig_dtype = params_dtype
+
+        if hidden_size % MXFP8_BLOCK_SIZE != 0:
+            raise ValueError(
+                f"MXFP8 MoE requires hidden_size divisible by {MXFP8_BLOCK_SIZE}, "
+                f"got {hidden_size}."
+            )
+        if intermediate_size_per_partition % MXFP8_BLOCK_SIZE != 0:
+            raise ValueError(
+                "MXFP8 MoE requires intermediate_size_per_partition divisible by "
+                f"{MXFP8_BLOCK_SIZE}, got {intermediate_size_per_partition}."
+            )
+
+        layer.num_experts = num_experts
+        weight_loader = extra_weight_attrs.get("weight_loader")
+        w13_num_shards = 2 if self.moe.is_act_and_mul else 1
+
+        # GEMM 1 weights: [E, (2I or I), H]
+        w13_weight = ModelWeightParameter(
+            data=torch.empty(
+                num_experts,
+                w13_num_shards * intermediate_size_per_partition,
+                hidden_size,
+                dtype=MXFP8_VALUE_DTYPE,
+            ),
+            input_dim=2,
+            output_dim=1,
+            weight_loader=weight_loader,
+        )
+        layer.register_parameter("w13_weight", w13_weight)
+
+        # GEMM 2 weights: [E, H, I]
+        w2_weight = ModelWeightParameter(
+            data=torch.empty(
+                num_experts,
+                hidden_size,
+                intermediate_size_per_partition,
+                dtype=MXFP8_VALUE_DTYPE,
+            ),
+            input_dim=2,
+            output_dim=1,
+            weight_loader=weight_loader,
+        )
+        layer.register_parameter("w2_weight", w2_weight)
+
+        # Per-block (K=32) E8M0 scales.
+        w13_weight_scale = ModelWeightParameter(
+            data=torch.empty(
+                num_experts,
+                w13_num_shards * intermediate_size_per_partition,
+                hidden_size // MXFP8_BLOCK_SIZE,
+                dtype=MXFP8_SCALE_DTYPE,
+            ),
+            input_dim=2,
+            output_dim=1,
+            weight_loader=weight_loader,
+        )
+        layer.register_parameter("w13_weight_scale", w13_weight_scale)
+
+        w2_weight_scale = ModelWeightParameter(
+            data=torch.empty(
+                num_experts,
+                hidden_size,
+                intermediate_size_per_partition // MXFP8_BLOCK_SIZE,
+                dtype=MXFP8_SCALE_DTYPE,
+            ),
+            input_dim=2,
+            output_dim=1,
+            weight_loader=weight_loader,
+        )
+        layer.register_parameter("w2_weight_scale", w2_weight_scale)
+
+        # Ensure the generic MoE weight-loader treats these as block scales.
+        set_weight_attrs(
+            layer.w13_weight_scale,
+            {"quant_method": FusedMoeWeightScaleSupported.BLOCK.value},
+        )
+        set_weight_attrs(
+            layer.w2_weight_scale,
+            {"quant_method": FusedMoeWeightScaleSupported.BLOCK.value},
+        )
+
+    @staticmethod
+    def _check_weight_dtypes(layer: torch.nn.Module) -> None:
+        """Validate weight and scale dtypes before processing."""
+        expected = {
+            "w13_weight": MXFP8_VALUE_DTYPE,
+            "w2_weight": MXFP8_VALUE_DTYPE,
+            "w13_weight_scale": MXFP8_SCALE_DTYPE,
+            "w2_weight_scale": MXFP8_SCALE_DTYPE,
+        }
+        for name, expected_dtype in expected.items():
+            actual = getattr(layer, name).dtype
+            if actual != expected_dtype:
+                raise ValueError(
+                    f"Expected {name} dtype {expected_dtype}, got {actual}."
+                )
+
+    def _dequant_mxfp8_weights_to_bf16(self, layer: RoutedExperts) -> None:
+        """One-time MXFP8->BF16 weight dequant for the emulation path.
+
+        On devices without a native MXFP8 MoE kernel (e.g. gfx942 / MI300),
+        ``Mxfp8EmulationTritonExperts`` otherwise dequantizes every expert
+        weight to BF16 on *every* forward step -- the dominant cost (conc1
+        ~1.3 tok/s). Doing the dequant once here and replacing the MXFP8
+        parameters with BF16 makes the MoE run exactly like a plain BF16
+        checkpoint (full precision, no per-step dequant); SwiGLU-OAI is still
+        applied by the experts' ``activation()`` override. The MXFP8 weights
+        are freed by ``replace_parameter`` (BF16 is 2x their size; the small
+        E8M0 scale tensors are left in place, unused).
+        """
+        from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+            dequant_mxfp8_to_bf16,
+        )
+
+        target_dtype = getattr(layer, "orig_dtype", torch.bfloat16)
+        num_experts = layer.w13_weight.shape[0]
+
+        # dequant_mxfp8_to_bf16 handles arbitrary leading dims (*x.shape[:-1]),
+        # so dequant the whole [E, N, K] weight in one vectorized call.
+        w13_bf16 = dequant_mxfp8_to_bf16(layer.w13_weight, layer.w13_weight_scale).to(
+            target_dtype
+        )
+        w2_bf16 = dequant_mxfp8_to_bf16(layer.w2_weight, layer.w2_weight_scale).to(
+            target_dtype
+        )
+
+        replace_parameter(layer, "w13_weight", w13_bf16)
+        replace_parameter(layer, "w2_weight", w2_bf16)
+
+        logger.info_once(
+            "MXFP8->BF16 load-time dequant complete (%d experts/layer); MoE "
+            "now runs in BF16 with no per-step dequant.",
+            num_experts,
+        )
+
+    def process_weights_after_loading(self, layer: RoutedExperts) -> None:
+        # TODO(bnell): why is this required only for mxfp8?
+        if getattr(layer, "_already_called_process_weights_after_loading", False):
+            return
+        layer._already_called_process_weights_after_loading = True
+
+        self._check_weight_dtypes(layer)
+
+        layer.weight_block_size = self.weight_block_size
+
+        w13, w2, w13_scale, w2_scale = convert_to_fp8_moe_kernel_format(
+            fp8_backend=self.mxfp8_backend,
+            layer=layer,
+            w13=layer.w13_weight,
+            w2=layer.w2_weight,
+            w13_scale=layer.w13_weight_scale,
+            w2_scale=layer.w2_weight_scale,
+            w13_input_scale=None,
+            w2_input_scale=None,
+        )
+
+        replace_parameter(layer, "w13_weight", w13)
+        replace_parameter(layer, "w2_weight", w2)
+        replace_parameter(layer, "w13_weight_scale", w13_scale)
+        replace_parameter(layer, "w2_weight_scale", w2_scale)
+
+        self.moe_quant_config = self.get_fused_moe_quant_config(layer)
+        assert self.moe_quant_config is not None
+        assert self.experts_cls is not None
+        self.moe_kernel = make_fp8_moe_kernel(
+            moe_quant_config=self.moe_quant_config,
+            moe_config=self.moe,
+            fp8_backend=self.mxfp8_backend,
+            experts_cls=self.experts_cls,
+            routing_tables=layer._expert_routing_tables(),
+        )
+        self.moe_kernel.fused_experts.keep_constants(layer)
+
+        # No native MXFP8 MoE kernel on this device (e.g. gfx942): the emulation
+        # experts would dequant MXFP8->BF16 every forward step. Convert the
+        # weights to BF16 once, here, so the MoE runs like a BF16 checkpoint.
+        # Opt out (VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD=0) to keep the 1-byte
+        # MXFP8 weights and dequant per-step (~half the memory, much slower).
+        if (
+            self.mxfp8_backend == Fp8MoeBackend.EMULATION
+            and envs.VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD
+        ):
+            self._dequant_mxfp8_weights_to_bf16(layer)
+
+    def get_fused_moe_quant_config(
+        self, layer: RoutedExperts
+    ) -> FusedMoEQuantConfig | None:
+        return make_fp8_moe_quant_config(
+            fp8_backend=self.mxfp8_backend,
+            w1_scale=layer.w13_weight_scale,
+            w2_scale=layer.w2_weight_scale,
+            a1_scale=None,
+            a2_scale=None,
+            block_shape=self.weight_block_size,
+            swiglu_limit=getattr(layer, "swiglu_limit", None),
+            gemm1_alpha=getattr(layer, "swiglu_alpha", None),
+            gemm1_beta=getattr(layer, "swiglu_beta", None),
+            layer=layer,
+        )
+
+    def apply_monolithic(
+        self,
+        layer: RoutedExperts,
+        x: torch.Tensor,
+        router_logits: torch.Tensor,
+        input_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        assert self.is_monolithic
+        assert self.moe_kernel is not None
+        return self.moe_kernel.apply_monolithic(
+            x,
+            layer.w13_weight,
+            layer.w2_weight,
+            router_logits,
+            activation=layer.activation,
+            global_num_experts=layer.global_num_experts,
+            expert_map=layer.expert_map,
+            apply_router_weight_on_input=layer.apply_router_weight_on_input,
+            num_expert_group=layer.num_expert_group,
+            topk_group=layer.topk_group,
+            e_score_correction_bias=layer.e_score_correction_bias,
+            routed_scaling_factor=layer.routed_scaling_factor,
+            routing_sink=layer.routing_sink,
+        )
+
+    def apply(
+        self,
+        layer: RoutedExperts,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        shared_experts: SharedExperts | None,
+        shared_experts_input: torch.Tensor | None,
+    ) -> torch.Tensor | UnfinalizedMoEOutput:
+        assert not self.is_monolithic
+        assert self.moe_kernel is not None
+        return self.moe_kernel.apply(
+            x,
+            layer.w13_weight,
+            layer.w2_weight,
+            topk_weights,
+            topk_ids,
+            activation=layer.activation,
+            global_num_experts=layer.global_num_experts,
+            expert_map=layer.expert_map,
+            apply_router_weight_on_input=layer.apply_router_weight_on_input,
+            shared_experts=shared_experts,
+            shared_experts_input=shared_experts_input,
+        )
+
+
+# Register the method classes for ModelOptMxFp8Config
+ModelOptMxFp8Config.FusedMoEMethodCls = ModelOptMxFp8FusedMoE
+ModelOptMxFp8Config.KVCacheMethodCls = ModelOptKVCacheMethod
+
+
+class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
+    """Config class for ModelOpt MIXED_PRECISION.
+
+    Supports checkpoints where different layers use different quantization
+    algorithms (e.g., FP8 for dense layers and NVFP4 for MoE experts).
+    The per-layer algorithm is specified in the ``quantized_layers`` dict
+    inside ``config.json``'s ``quantization_config`` (preferred) or the
+    legacy ``hf_quant_config.json``.
+    """
+
+    def __init__(
+        self,
+        kv_cache_quant_method: str | None,
+        exclude_modules: list[str],
+        quantized_layers: dict[str, dict[str, Any]],
+        fp8_config: ModelOptFp8Config,
+        nvfp4_config: ModelOptNvFp4Config,
+        w4a16_nvfp4_config: ModelOptNvFp4Config,
+        mxfp8_config: ModelOptMxFp8Config,
+    ) -> None:
+        super().__init__(exclude_modules)
+        self.kv_cache_quant_method = kv_cache_quant_method
+        self.quantized_layers = quantized_layers
+        for prefix, recipe in quantized_layers.items():
+            codec = recipe.get("quant_algo", "").lower()
+            if codec in B12X_BLOCK_CODECS and any(
+                recipe.get(key) != value
+                for key, value in {
+                    "group_size": B12X_BLOCK_CODECS[codec][0],
+                    "block_payload_bytes": B12X_BLOCK_CODECS[codec][1],
+                    "packing": "ggml",
+                }.items()
+            ):
+                raise ValueError(
+                    f"unsupported {codec.upper()} block contract for {prefix}: {recipe}"
+                )
+            encoding = recipe.get("weight_scale_encoding")
+            if encoding is not None and (
+                encoding not in CSF_SCALE_ENCODINGS
+                or codec not in ("nvfp4", "w4a16_nvfp4")
+            ):
+                raise ValueError(
+                    f"unsupported weight_scale_encoding for {prefix}: {recipe}"
+                )
+        self.fp8_config = fp8_config
+        self.nvfp4_config = nvfp4_config
+        self.w4a16_nvfp4_config = w4a16_nvfp4_config
+        self.mxfp8_config = mxfp8_config
+
+        block_sizes = {
+            int(layer_info.get("group_size", 128))
+            for layer_info in quantized_layers.values()
+            if layer_info.get("quant_algo", "").upper() in _BLOCK_FP8_MOE_ALGOS
+        }
+        if len(block_sizes) > 1:
+            raise ValueError(
+                "MIXED_PRECISION currently requires all block-FP8 MoE layers "
+                f"to use one group_size, got {sorted(block_sizes)}."
+            )
+        block_size = next(iter(block_sizes), 128)
+        self.fp8_block_config = Fp8Config(
+            is_checkpoint_fp8_serialized=True,
+            activation_scheme="dynamic",
+            weight_block_size=[block_size, block_size],
+        )
+
+    def has_blocked_weights(self) -> bool:
+        # Same gate as ModelOptFp8Config.has_blocked_weights, resolved per
+        # layer: "+quant_fp8" must be on as soon as any layer is block-scaled.
+        return any(
+            info.get("quant_algo", "").upper() in _BLOCK_FP8_MOE_ALGOS
+            for info in self.quantized_layers.values()
+        )
+
+    def get_name(self) -> QuantizationMethods:
+        return "modelopt_mixed"
+
+    def get_checkpoint_weight_mapper(self) -> WeightsMapper:  # type: ignore[override]
+        """Pair CSF scale streams, on top of the usual name mappings."""
+        mapper = super().get_checkpoint_weight_mapper()
+        encodings = {
+            encoding
+            for info in self.quantized_layers.values()
+            if (encoding := info.get("weight_scale_encoding")) is not None
+        }
+        if not encodings:
+            return mapper
+        transform = csf_weights_transform(encodings)
+        return mapper | WeightsMapper(weights_transforms=[transform])
+
+    def get_supported_act_dtypes(self) -> list[torch.dtype]:
+        return [torch.bfloat16, torch.half]
+
+    @classmethod
+    def get_min_capability(cls) -> int:
+        # Turing and up (SM75+): NVFP4 routed experts run via Marlin W4A16
+        # (SM75+), FP8 weight-only dense via MarlinFP8 (cc>=7.5), and FP8 MoE,
+        # if present, via Marlin (TritonExperts gates its FP8 schemes behind
+        # supports_fp8(), cc>=89). None of these paths require native FP8 tensor
+        # cores, so SM75 is sufficient. Validated end-to-end on a Tesla T4
+        # (SM75) and A100 (SM80). Pairs with the FlashInfer attention SM80
+        # lower bound so SM75 auto-selects a supported attention backend.
+        return 75
+
+    @classmethod
+    def override_quantization_method(
+        cls, hf_quant_cfg, user_quant, hf_config=None
+    ) -> QuantizationMethods | None:
+        algo = cls._extract_modelopt_quant_algo(hf_quant_cfg)
+        if algo is not None and algo == "MIXED_PRECISION":
+            return "modelopt_mixed"
+        return None
+
+    @classmethod
+    def _from_config(
+        cls,
+        *,
+        quant_method: str,
+        kv_cache_quant_method: str | None,
+        exclude_modules: list[str],
+        original_config: dict[str, Any],
+        group_size: int | None,
+        **kwargs: Any,
+    ) -> "ModelOptMixedPrecisionConfig":
+        quantization_args = original_config.get("_online_quantization_args")
+        if "quantization" in original_config:
+            quantized_layers = original_config["quantization"].get(
+                "quantized_layers", {}
             )
         else:
-            assert self.kernel is not None
-            return self.kernel(
-                x,
-                layer.w13_weight,
-                layer.w2_weight,
-                topk_weights,
-                topk_ids,
-                inplace=False,
-                activation=layer.activation,
-                global_num_experts=layer.global_num_experts,
-                expert_map=layer.expert_map,
-                apply_router_weight_on_input=layer.apply_router_weight_on_input,
+            quantized_layers = original_config.get("quantized_layers", {})
+
+        if not quantized_layers:
+            raise ValueError(
+                "MIXED_PRECISION quant_algo requires a non-empty "
+                "'quantized_layers' mapping in the quantization config."
             )
 
+        # Determine group_size from the first NVFP4-family entry if not
+        # provided. Both NVFP4 (W4A4) and W4A16_NVFP4 share the same packing
+        # + group-size convention; either entry resolves the value.
+        if group_size is None:
+            for layer_info in quantized_layers.values():
+                if layer_info.get("quant_algo", "").upper() in (
+                    "NVFP4",
+                    "W4A16_NVFP4",
+                ):
+                    group_size = layer_info.get("group_size", 16)
+                    break
+        if group_size is None:
+            group_size = 16
 
-ModelOptNvFp4Config.LinearMethodCls = ModelOptNvFp4LinearMethod
-ModelOptNvFp4Config.FusedMoEMethodCls = ModelOptNvFp4FusedMoE
-ModelOptNvFp4Config.KVCacheMethodCls = ModelOptFp8KVCacheMethod
+        fp8_config = ModelOptFp8Config(
+            quant_method="FP8",
+            is_checkpoint_fp8_serialized=True,
+            kv_cache_quant_method=kv_cache_quant_method,
+            exclude_modules=[],
+        )
+        nvfp4_config = ModelOptNvFp4Config(
+            is_checkpoint_nvfp4_serialized=True,
+            kv_cache_quant_algo=kv_cache_quant_method,
+            exclude_modules=[],
+            group_size=group_size,
+            quantization_args=quantization_args,
+        )
+        # Sibling config for layers that declare quant_algo: "W4A16_NVFP4".
+        # get_quant_method resolves this sub-config to the (kNvfp4Static, None)
+        # QuantSpec (W4A16) for the generic ModelOptLinearMethod. The MoE side
+        # reads quant_config.quant_method == "W4A16_NVFP4" to set use_a16 →
+        # Marlin backend in ModelOptNvFp4FusedMoE.__init__.
+        w4a16_nvfp4_config = ModelOptNvFp4Config(
+            quant_method="W4A16_NVFP4",
+            is_checkpoint_nvfp4_serialized=True,
+            kv_cache_quant_algo=kv_cache_quant_method,
+            exclude_modules=[],
+            group_size=group_size,
+            quantization_args=quantization_args,
+        )
+
+        mxfp8_config = ModelOptMxFp8Config(
+            is_checkpoint_mxfp8_serialized=True,
+            kv_cache_quant_algo=kv_cache_quant_method,
+            exclude_modules=[],
+        )
+
+        return cls(
+            kv_cache_quant_method=kv_cache_quant_method,
+            exclude_modules=exclude_modules,
+            quantized_layers=quantized_layers,
+            fp8_config=fp8_config,
+            nvfp4_config=nvfp4_config,
+            w4a16_nvfp4_config=w4a16_nvfp4_config,
+            mxfp8_config=mxfp8_config,
+        )
+
+    def _resolve_quant_algo(self, prefix: str) -> str | None:
+        """Look up the quant_algo for a vLLM-side layer prefix.
+
+        Tries three strategies in order:
+        1. Direct lookup in ``quantized_layers``.
+        2. Packed/fused-layer lookup (unfuse via ``packed_modules_mapping``).
+        3. Prefix-based lookup for RoutedExperts (any child key starts with
+           ``prefix + "."``).
+
+        Returns the upper-cased quant_algo string, or *None* if the prefix
+        is not found.
+        """
+        # 1. Direct lookup
+        for candidate in self._quantized_layer_prefix_candidates(prefix):
+            if candidate in self.quantized_layers:
+                return self.quantized_layers[candidate]["quant_algo"].upper()
+
+        # 2. Packed / fused layer lookup
+        proj_name = prefix.rsplit(".", 1)[-1]
+        if self.packed_modules_mapping and proj_name in self.packed_modules_mapping:
+            algos: set[str] = set()
+            base = prefix.rsplit(".", 1)[0]
+            for base_candidate in self._quantized_layer_prefix_candidates(base):
+                for shard_name in self.packed_modules_mapping[proj_name]:
+                    shard_prefix = f"{base_candidate}.{shard_name}"
+                    if shard_prefix in self.quantized_layers:
+                        algos.add(
+                            self.quantized_layers[shard_prefix]["quant_algo"].upper()
+                        )
+            if len(algos) == 1:
+                return algos.pop()
+            if len(algos) > 1:
+                raise ValueError(
+                    f"Mixed quant_algo within fused layer {prefix}: "
+                    f"{algos}. All shards must use the same quantization."
+                )
+
+        # 3. Prefix-based lookup (for RoutedExperts / parent modules)
+        for candidate in self._quantized_layer_prefix_candidates(prefix):
+            prefix_dot = candidate + "."
+            for key, info in self.quantized_layers.items():
+                if key.startswith(prefix_dot):
+                    return info["quant_algo"].upper()
+
+        # RoutedExperts expert prefix is e.g. "...moe.experts", while ModelOpt's
+        # quantized_layers entries use "...moe.gate_proj" / "...moe.up_proj".
+        if prefix.endswith(".experts"):
+            parent_dot = prefix.rsplit(".experts", 1)[0] + "."
+            for key, info in self.quantized_layers.items():
+                if key.startswith(parent_dot):
+                    return info["quant_algo"].upper()
+
+        # 4. Parent-prefix fallback for fused projections whose config lists
+        # shard names instead of vLLM's packed module name.
+        fused_projection_shards = {
+            "qkv_proj": ("q_proj", "k_proj", "v_proj"),
+            "gate_up_proj": ("gate_proj", "up_proj"),
+        }
+        shard_names = fused_projection_shards.get(proj_name)
+        if shard_names is not None:
+            for candidate in self._quantized_layer_prefix_candidates(prefix):
+                parent_dot = candidate.rsplit(".", 1)[0] + "."
+                shard_algos: set[str] = set()
+                for shard_name in shard_names:
+                    shard_prefix = f"{parent_dot}{shard_name}"
+                    if shard_prefix in self.quantized_layers:
+                        algo = self.quantized_layers[shard_prefix]["quant_algo"].upper()
+                        shard_algos.add(algo)
+                if len(shard_algos) == 1:
+                    return shard_algos.pop()
+                if len(shard_algos) > 1:
+                    raise ValueError(
+                        f"Mixed quant_algo within fused layer {prefix}: "
+                        f"{shard_algos}. All shards must use the same quantization."
+                    )
+
+        return None
+
+    @staticmethod
+    def _quantized_layer_prefix_candidates(prefix: str) -> tuple[str, ...]:
+        candidates = [prefix]
+
+        if prefix.endswith(".lm_head"):
+            candidates.append("lm_head")
+
+        if prefix.startswith("language_model.model."):
+            candidates.append(
+                "model.language_model." + prefix[len("language_model.model.") :]
+            )
+        elif prefix.startswith("model.language_model."):
+            candidates.append(
+                "language_model.model." + prefix[len("model.language_model.") :]
+            )
+
+        return tuple(dict.fromkeys(candidates))
+
+    def get_quant_method(
+        self, layer: torch.nn.Module, prefix: str
+    ) -> "QuantizeMethodBase | None":
+        """Return quantize-method based on layer."""
+        # KV-cache quantization
+        if isinstance(layer, Attention):
+            if self.kv_cache_quant_method:
+                return ModelOptKVCacheMethod(self)
+            return None
+
+        # Excluded layers
+        if self.is_layer_excluded(prefix):
+            if isinstance(layer, (LinearBase, ParallelLMHead)):
+                return UnquantizedLinearMethod()
+            return None
+
+        quant_algo = self._resolve_quant_algo(prefix)
+
+        if quant_algo is not None and quant_algo.lower() in B12X_BLOCK_CODECS:
+            from .modelopt_block_quant import (
+                ModelOptBlockQuantLinearMethod,
+                ModelOptBlockQuantMoEMethod,
+            )
+
+            if isinstance(layer, RoutedExperts):
+                return ModelOptBlockQuantMoEMethod(
+                    layer.moe_config, codec=quant_algo.lower()
+                )
+            if isinstance(layer, (LinearBase, VocabParallelEmbedding)):
+                return ModelOptBlockQuantLinearMethod(codec=quant_algo.lower())
+            raise ValueError(
+                f"{quant_algo} requires a linear, embedding or routed experts"
+            )
+
+        if isinstance(layer, (LinearBase, ParallelLMHead)):
+            # Per-prefix algo -> its sub-config, then the generic linear method.
+            # resolve() reads group_size off whichever sub-config it is handed.
+            # Read-only — never write back, or a linear-only change leaks into
+            # the MoE method that shares the sub-config.
+            if quant_algo is None or quant_algo not in LINEAR_ALGOS:
+                # Layer not in quantized_layers — leave unquantized
+                return UnquantizedLinearMethod()
+            _, subcfg_attr = LINEAR_ALGOS[quant_algo]
+            return build_linear_method(getattr(self, subcfg_attr), quant_algo, prefix)
+
+        if isinstance(layer, RoutedExperts):
+            if quant_algo in _BLOCK_FP8_MOE_ALGOS:
+                return Fp8MoEMethod(self.fp8_block_config, layer)
+            if quant_algo == "FP8":
+                return ModelOptFp8MoEMethod(
+                    quant_config=self.fp8_config,
+                    moe_config=layer.moe_config,
+                )
+            if quant_algo == "NVFP4":
+                return ModelOptNvFp4FusedMoE(
+                    quant_config=self.nvfp4_config,
+                    moe_config=layer.moe_config,
+                )
+            if quant_algo == "W4A16_NVFP4":
+                return ModelOptNvFp4FusedMoE(
+                    quant_config=self.w4a16_nvfp4_config,
+                    moe_config=layer.moe_config,
+                )
+            if quant_algo == "MXFP8":
+                return ModelOptMxFp8FusedMoE(
+                    quant_config=self.mxfp8_config,
+                    moe_config=layer.moe_config,
+                )
+            return None
+
+        return None
+
+    def apply_vllm_mapper(self, hf_to_vllm_mapper: WeightsMapper):
+        super().apply_vllm_mapper(hf_to_vllm_mapper)
+        if self.quantized_layers:
+            self.quantized_layers = hf_to_vllm_mapper.apply_dict(self.quantized_layers)
+
+
+# ===========================================================================
+# Generic QuantKey-driven linear method
+#
+# ``ModelOptLinearMethod`` serves every ModelOpt linear format. It composes a
+# per-QuantKey weight scheme + activation scheme (the ``QuantSpec`` pair that
+# ``resolve`` produces from the checkpoint's quant_algo), runs a fixed
+# create/process lifecycle, selects the kernel from the pair, and applies.
+#
+# Adding a format:
+#   * Composes as a (weight, activation) key pair -> add a QuantKeyScheme per
+#     new key to SCHEME_FOR, plus a resolve() row returning the QuantSpec. No
+#     new method class; this is how every current format is built.
+#   * Needs format-wide state but the same lifecycle -> also return a
+#     FormatScheme subclass from that resolve() row (extra_weights / pre_process
+#     / post_process hooks).
+#   * Needs a different lifecycle entirely -> write a LinearMethodBase and
+#     register it in LINEAR_METHOD_BUILDERS by algo.
+#   In all cases accept the algo in the owning config's quant_method validation,
+#   so get_quant_method can dispatch it.
+# ===========================================================================
+
+
+class Role(Enum):
+    WEIGHT = "weight"
+    ACT = "activation"
+
+
+WEIGHT = Role.WEIGHT
+ACT = Role.ACT
+
+
+@dataclass(frozen=True)
+class CkptCtx:
+    """Per-checkpoint facts a QuantKey cannot carry."""
+
+    group_size: int | None = None
+    scale_block_size: tuple[int, int] | None = None
+
+
+@dataclass(frozen=True)
+class RuntimeDtypes:
+    """Runtime/model dtypes kernels need — format-agnostic."""
+
+    input_dtype: torch.dtype
+    out_dtype: torch.dtype
+
+
+@dataclass(frozen=True)
+class Shapes:
+    """Layer geometry from create_weights args."""
+
+    output_partition_sizes: list[int]
+    input_size_per_partition: int
+    params_dtype: torch.dtype
+
+    @property
+    def output_size_per_partition(self) -> int:
+        return sum(self.output_partition_sizes)
+
+    @property
+    def num_partitions(self) -> int:
+        return len(self.output_partition_sizes)
+
+
+class QuantKeyScheme:
+    """One scheme per QuantKey. Selected by key *content*; the base supplies the
+    ``role`` from the slot it fills the key into (wkey->WEIGHT, akey->ACT).
+
+    Every scheme branches on ``role`` explicitly and ``reject``s any role it has
+    not validated — never falling through to the wrong role's registration,
+    which would allocate the wrong parameters and produce garbage silently.
+    """
+
+    key: QuantKey
+
+    def create_weights(self, layer, role, ctx, shapes, wl) -> None:
+        raise NotImplementedError
+
+    def process(self, layer, role) -> None:
+        pass
+
+    @staticmethod
+    def reject(role) -> None:
+        raise NotImplementedError(
+            f"role {role!r} not validated for this QuantKey scheme"
+        )
+
+    @staticmethod
+    def register_params(layer, name, shape, dtype, cls, wl, *, init=None, **dims):
+        p = cls(data=torch.empty(shape, dtype=dtype), weight_loader=wl, **dims)
+        if init is not None:
+            p.data.fill_(init)
+        layer.register_parameter(name, p)
+
+
+class KNvfp4Static(QuantKeyScheme):
+    """NVFP4 weight scheme (W4A4 and W4A16 share it). Weight-role only today."""
+
+    key = kNvfp4Static
+
+    def create_weights(self, layer, role, ctx, shapes, wl) -> None:
+        if role is not WEIGHT:
+            self.reject(role)
+        if shapes.input_size_per_partition % 16 != 0:
+            raise ValueError(
+                "Unsupported model when in features size is not multiple of 16"
+            )
+        # Packed NVFP4 weight: 2 fp4 items per byte along the input dim.
+        self.register_params(
+            layer,
+            "weight",
+            (shapes.output_size_per_partition, shapes.input_size_per_partition // 2),
+            torch.uint8,
+            ModelWeightParameter,
+            wl,
+            input_dim=1,
+            output_dim=0,
+        )
+        # Per-tensor global weight scale.
+        self.register_params(
+            layer,
+            "weight_scale_2",
+            (shapes.num_partitions,),
+            torch.float32,
+            PerTensorScaleParameter,
+            wl,
+        )
+        # Per-block (group_size) weight scale. Initialized to NaN (rather than
+        # left as torch.empty garbage) so an unloaded scale is unambiguously
+        # detectable in process() below, matching the sentinel pattern in #45320.
+        self.register_params(
+            layer,
+            "weight_scale",
+            (
+                shapes.output_size_per_partition,
+                shapes.input_size_per_partition // ctx.group_size,
+            ),
+            torch.float8_e4m3fn,
+            ModelWeightParameter,
+            wl,
+            input_dim=1,
+            output_dim=0,
+            init=float("nan"),
+        )
+
+    def process(self, layer, role) -> None:
+        if role is not WEIGHT:
+            self.reject(role)
+        # Sanity-check: weight_scale must have been overwritten by the weight
+        # loader. A value still equal to the NaN sentinel it was created with
+        # means the FP4 weights were never actually loaded (e.g. the
+        # checkpoint stores this layer as BF16 and the weight loader silently
+        # skipped it).
+        if torch.isnan(layer.weight_scale.float()).any():
+            raise RuntimeError(
+                f"NVFP4 weight_scale for layer "
+                f"{getattr(layer, 'name', repr(layer))!r} was never loaded "
+                "(still NaN). The checkpoint likely stores this layer as "
+                "BF16 (not FP4). Fix: pass quant_config=None when "
+                "constructing this layer, or add it to the quantization "
+                "ignore list."
+            )
+        if torch.unique(layer.weight_scale_2).numel() != 1:
+            logger.warning_once(
+                "In NVFP4 linear, the global weight scale differs across "
+                "parallel layers (e.g. q_proj, k_proj, v_proj). This will "
+                "likely reduce accuracy. Consider a checkpoint with the same "
+                "global NVFP4 scale for fused weights."
+            )
+        # Raw max, no reciprocation — Marlin/cutlass want ModelOpt's amax/2688.
+        weight_global_scale = layer.weight_scale_2.max().to(torch.float32)
+        replace_parameter(layer, "weight_global_scale", weight_global_scale)
+        # Kernels read weight_global_scale; the loaded param keeps its data.
+        retire_parameter(layer, "weight_scale_2")
+
+
+class KNvfp4Dynamic(QuantKeyScheme):
+    """NVFP4 activation scheme (W4A4). Has a static global input scale on disk;
+    the per-group scale is computed at runtime inside the kernel."""
+
+    key = kNvfp4Dynamic
+
+    def create_weights(self, layer, role, ctx, shapes, wl) -> None:
+        if role is not ACT:
+            self.reject(role)
+        self.register_params(
+            layer,
+            "input_scale",
+            (shapes.num_partitions,),
+            torch.float32,
+            PerTensorScaleParameter,
+            wl,
+        )
+
+    def process(self, layer, role) -> None:
+        if role is not ACT:
+            self.reject(role)
+        if torch.unique(layer.input_scale).numel() != 1:
+            logger.warning_once(
+                "In NVFP4 linear, the global input scale differs across "
+                "parallel layers (e.g. q_proj, k_proj, v_proj). This will "
+                "likely reduce accuracy. Consider a checkpoint with the same "
+                "global NVFP4 scale for fused weights."
+            )
+        input_global_scale = layer.input_scale.max().to(torch.float32)
+        replace_parameter(layer, "input_global_scale", input_global_scale)
+        replace_parameter(
+            layer,
+            "input_global_scale_inv",
+            (1.0 / layer.input_global_scale).to(torch.float32),
+        )
+        # Kernels read input_global_scale; the loaded param keeps its data.
+        retire_parameter(layer, "input_scale")
+
+
+class KFp8StaticTensor(QuantKeyScheme):
+    """Plain per-tensor static FP8 — bivalent: serves BOTH the weight slot and
+    the activation slot (W8A8). One key in both QuantSpec slots."""
+
+    key = kFp8StaticTensorSym
+
+    def create_weights(self, layer, role, ctx, shapes, wl) -> None:
+        if role is WEIGHT:
+            self.register_params(
+                layer,
+                "weight",
+                (shapes.output_size_per_partition, shapes.input_size_per_partition),
+                torch.float8_e4m3fn,
+                ModelWeightParameter,
+                wl,
+                input_dim=1,
+                output_dim=0,
+            )
+            layer.orig_dtype = shapes.params_dtype
+            self.register_params(
+                layer,
+                "weight_scale",
+                (shapes.num_partitions,),
+                torch.float32,
+                PerTensorScaleParameter,
+                wl,
+                init=FP8_SCALE_SENTINEL,
+            )
+        elif role is ACT:
+            self.register_params(
+                layer,
+                "input_scale",
+                (shapes.num_partitions,),
+                torch.float32,
+                PerTensorScaleParameter,
+                wl,
+                init=FP8_SCALE_SENTINEL,
+            )
+        else:
+            self.reject(role)
+
+    def process(self, layer, role) -> None:
+        if role is WEIGHT:
+            weight = layer.weight
+            weight_scale = layer.weight_scale
+            if current_platform.is_fp8_fnuz() and weight.dtype == torch.float8_e4m3fn:
+                weight, weight_scale, input_scale = normalize_e4m3fn_to_e4m3fnuz(
+                    weight, weight_scale, getattr(layer, "input_scale", None)
+                )
+                if input_scale is not None:
+                    replace_parameter(layer, "input_scale", input_scale)
+            max_w_scale = weight_scale.max()
+            if not (weight_scale == weight_scale[0]).all():
+                max_w_scale, weight = requantize_with_max_scale(
+                    weight, weight_scale, layer.logical_widths
+                )
+            # Transposed here rather than in the kernel: ModelOpt maps each
+            # fp8 key to exactly one kernel, so the layout is key-determined.
+            replace_parameter(layer, "weight", weight.t())
+            # The param keeps its checkpoint dims; Humming reads the (K, N) layout.
+            layer.processed_weight_dims = (0, 1)
+            replace_parameter(layer, "weight_scale", max_w_scale)
+        elif role is ACT:
+            if torch.unique(layer.input_scale).numel() != 1:
+                logger.warning_once(
+                    "In FP8 linear, the static input scale differs across "
+                    "parallel layers (e.g. q_proj, k_proj, v_proj). Collapsing "
+                    "them to the max will likely reduce accuracy. Consider a "
+                    "checkpoint with the same input scale for fused weights."
+                )
+            replace_parameter(layer, "input_scale", layer.input_scale.max())
+        else:
+            self.reject(role)
+
+
+class KFp8StaticChannel(QuantKeyScheme):
+    """Per-channel static FP8 weight (the 'PcPt' weight). Weight-role only —
+    there is no static per-channel *activation* today."""
+
+    key = kFp8StaticTokenSym
+
+    def create_weights(self, layer, role, ctx, shapes, wl) -> None:
+        if role is not WEIGHT:
+            self.reject(role)
+        self.register_params(
+            layer,
+            "weight",
+            (shapes.output_size_per_partition, shapes.input_size_per_partition),
+            torch.float8_e4m3fn,
+            ModelWeightParameter,
+            wl,
+            input_dim=1,
+            output_dim=0,
+        )
+        self.register_params(
+            layer,
+            "weight_scale",
+            (shapes.output_size_per_partition,),
+            torch.float32,
+            ChannelQuantScaleParameter,
+            wl,
+            output_dim=0,
+            init=FP8_SCALE_SENTINEL,
+        )
+
+    def process(self, layer, role) -> None:
+        if role is not WEIGHT:
+            self.reject(role)
+        weight, weight_scale, _ = process_fp8_weight_channel_strategy(
+            layer.weight, layer.weight_scale.data
+        )
+        replace_parameter(layer, "weight", weight)
+        # The param keeps its checkpoint dims; Humming reads the (K, N) layout.
+        layer.processed_weight_dims = (0, 1)
+        replace_parameter(layer, "weight_scale", weight_scale)
+
+
+class KFp8Block128(QuantKeyScheme):
+    """128x128 block-static FP8 weight ('PbWo'). Weight-role only. ModelOpt
+    exports the scale 4-D [out_blk,1,in_blk,1]; process squeezes to 2-D.
+    No transpose (block kernel keeps [out,in])."""
+
+    key = kFp8Static128BlockSym
+
+    def create_weights(self, layer, role, ctx, shapes, wl) -> None:
+        if role is not WEIGHT:
+            self.reject(role)
+        out = shapes.output_size_per_partition
+        in_ = shapes.input_size_per_partition
+        # Scale sized by cdiv to match the checkpoint's block grid (the last
+        # output block may be partial). Weight is registered at its logical
+        # size; a non-128 output width is padded to a block boundary by the
+        # _Fp8PbWoPartialBlock format scheme. Input must be 128-aligned (same as
+        # #53132, which only pads the output).
+        if in_ % 128 != 0:
+            raise ValueError(f"FP8_PB_WO requires in divisible by 128, got {in_}")
+        self.register_params(
+            layer,
+            "weight",
+            (out, in_),
+            torch.float8_e4m3fn,
+            ModelWeightParameter,
+            wl,
+            input_dim=1,
+            output_dim=0,
+        )
+        ob, ib = cdiv(out, 128), in_ // 128
+        self.register_params(
+            layer,
+            "weight_scale",
+            (ob, 1, ib, 1),
+            torch.float32,
+            BlockQuantScaleParameter,
+            wl,
+            input_dim=2,
+            output_dim=0,
+            init=FP8_SCALE_SENTINEL,
+        )
+        layer.weight_block_size = [128, 128]
+
+    def process(self, layer, role) -> None:
+        if role is not WEIGHT:
+            self.reject(role)
+        s = layer.weight_scale.data
+        if s.dim() == 4:
+            s = s.squeeze(1).squeeze(-1)  # [ob,1,ib,1] -> [ob,ib]
+        elif s.dim() != 2:
+            raise ValueError(
+                f"Unexpected FP8_PB_WO weight_scale shape {tuple(s.shape)}"
+            )
+        replace_parameter(layer, "weight_scale", s.contiguous())
+
+
+class KMxfp8Static(QuantKeyScheme):
+    """MXFP8 weight: fp8-e4m3 values + per-32-block e8m0 (uint8) scale.
+    Weight-role only. process is validate-only plus an idempotency guard."""
+
+    key = kMxfp8Static
+
+    @staticmethod
+    def get_scale_weight_loader(weight_loader: Callable, ctx: CkptCtx) -> Callable:
+        block_rows, block_cols = ctx.scale_block_size or (1, MXFP8_BLOCK_SIZE)
+        if block_rows < 1 or block_cols != MXFP8_BLOCK_SIZE:
+            raise NotImplementedError(
+                f"MXFP8 checkpoint scale block {ctx.scale_block_size} is unsupported"
+            )
+
+        def scaled_loader(param, loaded_weight, *args, **kwargs):
+            assert loaded_weight.dtype in (torch.uint8, torch.float8_e8m0fnu)
+            loaded_weight = loaded_weight.view(torch.uint8).repeat_interleave(
+                block_rows, dim=0
+            )
+            return weight_loader(param, loaded_weight, *args, **kwargs)
+
+        return scaled_loader if block_rows > 1 else weight_loader
+
+    def create_weights(self, layer, role, ctx, shapes, wl) -> None:
+        if role is not WEIGHT:
+            self.reject(role)
+        if shapes.input_size_per_partition % MXFP8_BLOCK_SIZE != 0:
+            raise ValueError(
+                f"MXFP8 requires input size divisible by {MXFP8_BLOCK_SIZE}, "
+                f"got {shapes.input_size_per_partition}"
+            )
+        self.register_params(
+            layer,
+            "weight",
+            (shapes.output_size_per_partition, shapes.input_size_per_partition),
+            MXFP8_VALUE_DTYPE,
+            ModelWeightParameter,
+            wl,
+            input_dim=1,
+            output_dim=0,
+        )
+        scale_loader = self.get_scale_weight_loader(wl, ctx)
+        self.register_params(
+            layer,
+            "weight_scale",
+            (
+                shapes.output_size_per_partition,
+                shapes.input_size_per_partition // MXFP8_BLOCK_SIZE,
+            ),
+            MXFP8_SCALE_DTYPE,
+            ModelWeightParameter,
+            scale_loader,
+            input_dim=1,
+            output_dim=0,
+        )
+        layer.weight_block_size = [1, MXFP8_BLOCK_SIZE]
+
+    def process(self, layer, role) -> None:
+        if role is not WEIGHT:
+            self.reject(role)
+        # Idempotency: the emulation kernel's post-load may replace the 1-byte
+        # MXFP8 weight with BF16 (VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD, default
+        # on). On a weight reload process runs again after that swap, so skip
+        # the fp8 asserts when the weight is already >=2-byte.
+        if layer.weight.element_size() >= 2:
+            return
+        if getattr(layer, "is_bmm", False) and layer.weight.ndim == 3:
+            return
+        assert layer.weight.ndim == 2 and layer.weight.dtype == MXFP8_VALUE_DTYPE
+        assert layer.weight_scale.ndim == 2
+        assert layer.weight_scale.dtype == MXFP8_SCALE_DTYPE
+
+
+class KDynamicNoParam(QuantKeyScheme):
+    """Dynamic activation with no stored scale (W8A8): quantized at runtime in
+    the kernel. NOT the same as activation=None (weight-only) — init_fp8 needs a
+    non-None activation key. Activation-role only. Serves the fp8 per-token, fp8
+    per-block, and mxfp8 dynamic activation keys."""
+
+    def create_weights(self, layer, role, ctx, shapes, wl) -> None:
+        if role is not ACT:
+            self.reject(role)
+        # dynamic -> nothing stored
+
+    def process(self, layer, role) -> None:
+        if role is not ACT:
+            self.reject(role)
+
+
+SCHEME_FOR: dict[QuantKey | None, QuantKeyScheme] = {
+    kNvfp4Static: KNvfp4Static(),
+    kNvfp4Dynamic: KNvfp4Dynamic(),
+    kFp8StaticTensorSym: KFp8StaticTensor(),
+    kFp8StaticTokenSym: KFp8StaticChannel(),
+    kFp8Static128BlockSym: KFp8Block128(),
+    kMxfp8Static: KMxfp8Static(),
+    kFp8DynamicTokenSym: KDynamicNoParam(),
+    kFp8Dynamic128Sym: KDynamicNoParam(),
+    kMxfp8Dynamic: KDynamicNoParam(),
+}
+
+
+def maybe_fuse_global_scales(layer) -> None:
+    """Alpha = input_global_scale * weight_global_scale, presence-gated.
+
+    W4A4 has both -> computed; W4A16 has no input_global_scale -> skipped.
+    """
+    if hasattr(layer, "weight_global_scale") and hasattr(layer, "input_global_scale"):
+        replace_parameter(
+            layer, "alpha", layer.input_global_scale * layer.weight_global_scale
+        )
+
+
+def select_linear_kernel(
+    spec: QuantSpec,
+    layer,
+    rt: RuntimeDtypes,
+    weight_shape: tuple[int, int] | None = None,
+):
+    """Thin family dispatcher on the weight key: nvfp4 / mxfp8 / fp8."""
+    w = spec.weight
+    assert isinstance(w, QuantKey), f"resolve() must supply a weight key, got {w!r}"
+    if w.dtype == FP4_DTYPE:
+        # W4A16 (activation is None) → use_a16=True, auto prefers FlashInfer
+        # CuTe-DSL backend on SM100/103 when available and Marlin otherwise,
+        # and honors --linear-backend (#50273); W4A4 → use_a16=False.
+        return init_nvfp4_linear_kernel(use_a16=spec.activation is None)
+    if w.scale.dtype == MXFP8_SCALE_DTYPE:
+        return init_mxfp8_linear_kernel(
+            weight_shape=weight_shape or layer.weight.shape,
+            bmm_batch_size=getattr(layer, "bmm_batch_size", None),
+        )
+    # fp8 family: init_fp8 routes block-vs-plain itself off the activation key,
+    # and needs a real key -- weight-only fp8 is not a ModelOpt format.
+    act = spec.activation
+    assert isinstance(act, QuantKey), f"fp8 needs an activation key, got {act!r}"
+    return init_fp8_linear_kernel(
+        activation_quant_key=act,
+        weight_quant_key=w,
+        input_dtype=rt.input_dtype,
+        out_dtype=rt.out_dtype,
+        weight_shape=weight_shape or layer.weight.shape,
+        module_name=type(layer).__name__,
+    )
+
+
+class FormatScheme:
+    """Optional per-format hooks that compose *around* the QuantKey schemes.
+
+    Extension seam for residue that belongs to a format as a whole rather than a
+    single QuantKey — an extra parameter the weight/activation schemes don't
+    cover, or a tweak before/after their ``process``. All hooks default to
+    no-ops; most formats need none (they are a pure ``(weight, activation)`` key
+    pair). To add one: subclass, override the hooks you need, and return an
+    instance from the format's ``resolve()`` branch — no change to
+    ``ModelOptLinearMethod`` itself.
+    """
+
+    def extra_weights(self, layer, shapes: "Shapes", ctx: CkptCtx, wl) -> None:
+        """Register format-level params (after the key schemes' weights)."""
+
+    def kernel_weight_shape(self, layer) -> tuple[int, int]:
+        """Return the weight shape the selected kernel will receive."""
+        return tuple(layer.weight.shape)
+
+    def pre_process(self, layer) -> None:
+        """Run before the key schemes' ``process``."""
+
+    def post_process(self, layer) -> None:
+        """Run after the key schemes' ``process``, before the kernel's."""
+
+    def apply(self, layer, x, bias, kernel_apply):
+        """Wrap the kernel's forward. ``kernel_apply(layer, x, bias) -> Tensor``.
+
+        Default: delegate unchanged. A format whose residue lives at compute
+        time (e.g. run the GEMM on a padded weight then slice the output back
+        to its logical width, #53132-style) overrides this and calls
+        ``kernel_apply`` in the middle.
+        """
+        return kernel_apply(layer, x, bias)
+
+
+class _Fp8PbWoPartialBlock(FormatScheme):
+    """FP8_PB_WO output width that is not a multiple of 128 (a partial trailing
+    block; e.g. GLM's replicated ``fused_qkv_a_proj`` = 2048 + 576 = 2624).
+
+    The block kernel needs full 128-blocks, so pad the weight up to the block
+    boundary with zeros before the kernel's post-load, then slice the GEMM
+    output back to the logical width. This is #53132's approach, expressed as
+    the format's compute-time residue on the generic method. The cdiv-sized
+    scale from ``KFp8Block128`` already matches the padded block count, so only
+    the weight rows and the output need adjusting.
+    """
+
+    def kernel_weight_shape(self, layer) -> tuple[int, int]:
+        out, in_ = layer.weight.shape
+        return (cdiv(out, 128) * 128, in_)
+
+    def post_process(self, layer) -> None:
+        w = layer.weight
+        out = w.shape[0]
+        pad = (-out) % 128
+        if not pad:
+            return
+        layer._pbwo_logical_out = out
+        padded = w.data.new_zeros(out + pad, w.shape[1])
+        padded[:out].copy_(w.data)
+        replace_parameter(layer, "weight", padded)
+
+    def apply(self, layer, x, bias, kernel_apply):
+        logical = getattr(layer, "_pbwo_logical_out", None)
+        if logical is None:  # width was block-aligned: nothing to trim
+            return kernel_apply(layer, x, bias)
+        # Run the GEMM on the padded weight without bias, then trim to the
+        # logical width and add bias (the padded rows produce zeros we drop).
+        out = kernel_apply(layer, x, None)
+        out = out[..., :logical].contiguous()
+        return out if bias is None else out.add_(bias)
+
+
+_PB_WO_PARTIAL_BLOCK = _Fp8PbWoPartialBlock()
+
+
+class _DropInputScale(FormatScheme):
+    """Interim: register then drop a W4A16 checkpoint's on-disk input_scale.
+
+    Kept for backward compat with previously-exported ModelOpt checkpoints.
+    """
+
+    def extra_weights(self, layer, shapes, ctx, wl) -> None:
+        data = torch.full((shapes.num_partitions,), torch.nan)
+        layer.register_parameter(
+            "input_scale", PerTensorScaleParameter(data=data, weight_loader=wl)
+        )
+
+    def post_process(self, layer) -> None:
+        scale = getattr(layer, "input_scale", None)
+        if scale is None:
+            return
+        if not torch.isnan(scale).all():
+            logger.warning_once(
+                "Dropping input_scale from a weight-only W4A16 NVFP4 "
+                "checkpoint (deprecated)."
+            )
+        # Weight-only: no kernel reads it; the loaded param keeps its data.
+        retire_parameter(layer, "input_scale")
+
+
+_DROP_INPUT_SCALE = _DropInputScale()
+
+
+@register_weight_loader_v2_supported_method
+class ModelOptLinearMethod(LinearMethodBase):
+    """Generic, format-agnostic ModelOpt linear method. Holds a weight scheme +
+    an activation scheme (from the QuantSpec pair) and an optional
+    ``FormatScheme``, runs a fixed lifecycle, selects the kernel from the pair,
+    and applies.
+
+    Registered for weight_loader_v2 (like every ModelOpt linear method) so the
+    ``BasevLLMParameter`` params route through the v2 fused loader, not the
+    legacy shape-assert path.
+    """
+
+    def __init__(
+        self,
+        spec: QuantSpec,
+        ctx: CkptCtx,
+        format_scheme=None,
+    ) -> None:
+        self.spec = spec
+        self.ctx = ctx
+        self.fmt = format_scheme or FormatScheme()
+        self.wkey = SCHEME_FOR[spec.weight]
+        self.akey = None if spec.activation is None else SCHEME_FOR[spec.activation]
+        # Only the fp8/mxfp8 kernels read input_dtype; nvfp4 ignores it. During
+        # real serving model_config is always set; fall back defensively when
+        # there is no config context (bare unit-test dispatch).
+        model_config = getattr(get_current_vllm_config_or_none(), "model_config", None)
+        dtype = (
+            model_config.dtype
+            if model_config is not None
+            else torch.get_default_dtype()
+        )
+        self.out_dtype = dtype
+        self.input_dtype = dtype
+        self.kernel: Any = None
+
+    @property
+    def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
+        w = self.spec.weight
+        return isinstance(w, QuantKey) and (
+            w.dtype == FP4_DTYPE
+            or (
+                w in (kFp8StaticTensorSym, kFp8StaticTokenSym)
+                and isinstance(self.kernel, CutlassFP8ScaledMMLinearKernel)
+                and type(self.fmt) is FormatScheme
+            )
+            or (
+                w == kFp8Static128BlockSym
+                and isinstance(self.kernel, CutlassFp8BlockScaledMMKernel)
+                and type(self.fmt) is _Fp8PbWoPartialBlock
+            )
+            or (
+                w == kMxfp8Static
+                and self.kernel is not None
+                and self.kernel.supports_pre_processed_weights
+            )
+        )
+
+    def create_weights(
+        self,
+        layer,
+        input_size_per_partition: int,
+        output_partition_sizes: list[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs,
+    ) -> None:
+        del input_size, output_size
+        weight_loader = extra_weight_attrs.get("weight_loader")
+        layer.logical_widths = output_partition_sizes
+        layer.input_size_per_partition = input_size_per_partition
+        layer.output_size_per_partition = sum(output_partition_sizes)
+        shapes = Shapes(output_partition_sizes, input_size_per_partition, params_dtype)
+
+        self.wkey.create_weights(layer, WEIGHT, self.ctx, shapes, weight_loader)
+        if self.akey:
+            self.akey.create_weights(layer, ACT, self.ctx, shapes, weight_loader)
+        self.fmt.extra_weights(layer, shapes, self.ctx, weight_loader)
+
+        rt = RuntimeDtypes(self.input_dtype, self.out_dtype)
+        self.kernel = select_linear_kernel(
+            self.spec,
+            layer,
+            rt,
+            weight_shape=self.fmt.kernel_weight_shape(layer),
+        )
+        expose_input_quant_key(layer, self.kernel)
+
+    def process_weights_after_loading(self, layer) -> None:
+        if self.spec.weight == kMxfp8Static and getattr(layer, "is_bmm", False):
+            self.kernel = init_mxfp8_linear_kernel(
+                weight_shape=(layer.weight.shape[-2], layer.weight.shape[-1]),
+                bmm_batch_size=layer.bmm_batch_size,
+            )
+        if is_weights_pre_processed():
+            if not self.supports_pre_processed_weights:
+                raise RuntimeError(
+                    f"{type(self.kernel).__name__} cannot use pre-processed weights"
+                )
+            if self.spec.weight in (kFp8StaticTensorSym, kFp8StaticTokenSym):
+                layer.processed_weight_dims = (0, 1)
+            elif self.spec.weight == kFp8Static128BlockSym:
+                logical_out = layer.output_size_per_partition
+                if logical_out % 128:
+                    layer._pbwo_logical_out = logical_out
+            return
+        self.fmt.pre_process(layer)
+        self.wkey.process(layer, WEIGHT)
+        if self.akey:
+            self.akey.process(layer, ACT)
+        maybe_fuse_global_scales(layer)
+        self.fmt.post_process(layer)
+        layer.is_w4a16_nvfp4 = (
+            self.spec.weight == kNvfp4Static and self.spec.activation is None
+        )
+        if getattr(layer, "_retain_weight_for_gather", False):
+            if not layer.is_w4a16_nvfp4:
+                raise NotImplementedError(
+                    "Gathered projection is only supported for ModelOpt W4A16 "
+                    "NVFP4 weights."
+                )
+            assert self.ctx.group_size is not None
+            # Copies: the kernel may write its layout into the params in place.
+            for name, src in (
+                ("_nvfp4_weight_for_gather", layer.weight),
+                ("_nvfp4_weight_scale_for_gather", layer.weight_scale),
+                ("_nvfp4_weight_global_scale_for_gather", layer.weight_global_scale),
+            ):
+                refill_derived(layer, name, src.detach().clone())
+            layer._nvfp4_group_size_for_gather = self.ctx.group_size
+        self.kernel.process_weights_after_loading(layer)
+
+    def dequantize_weight(self, layer: torch.nn.Module) -> torch.Tensor:
+        """Reconstruct serialized weights for online requantization."""
+        if self.wkey.key is kMxfp8Static:
+            return dequant_mxfp8_to_bf16(
+                layer.weight.contiguous(), layer.weight_scale.contiguous()
+            )
+        else:
+            raise NotImplementedError(
+                "ModelOpt weight dequantization is only supported for MXFP8."
+            )
+
+    def apply(self, layer, x, bias=None):
+        return self.fmt.apply(
+            layer,
+            x,
+            bias,
+            lambda lyr, inp, b: self.kernel.apply_weights(layer=lyr, x=inp, bias=b),
+        )
+
+
+def resolve(algo: str, subcfg, prefix: str):
+    """Turn a sub-config into (QuantSpec, CkptCtx, format_scheme).
+
+    Strictly read-only over ``subcfg``: in mixed precision the same sub-config
+    is shared with the MoE method, so writing back would leak a linear-only
+    change into MoE.
+    """
+    if algo == "FP8":
+        # Plain per-tensor static FP8 (W8A8): same key in both slots (bivalent).
+        ctx = CkptCtx()
+        return (
+            QuantSpec(weight=kFp8StaticTensorSym, activation=kFp8StaticTensorSym),
+            ctx,
+            None,
+        )
+    if algo == "FP8_PER_CHANNEL_PER_TOKEN":
+        # PcPt: per-channel static weight, dynamic per-token activation (W8A8).
+        ctx = CkptCtx()
+        return (
+            QuantSpec(weight=kFp8StaticTokenSym, activation=kFp8DynamicTokenSym),
+            ctx,
+            None,
+        )
+    if algo == "FP8_PB_WO":
+        # PbWo: 128x128 block-static weight, dynamic per-block activation (W8A8).
+        # The block kernel's post-load runs here; CompressedTensors block-FP8
+        # is the reference for this path. The FormatScheme pads a non-128 output
+        # width to a block boundary and trims the output back (#53132) -- a no-op
+        # for the common block-aligned case.
+        ctx = CkptCtx()
+        return (
+            QuantSpec(weight=kFp8Static128BlockSym, activation=kFp8Dynamic128Sym),
+            ctx,
+            _PB_WO_PARTIAL_BLOCK,
+        )
+    if algo == "MXFP8":
+        # MXFP8: block(32) e4m3 weight + e8m0 scale, dynamic activation.
+        ctx = CkptCtx()
+        return QuantSpec(weight=kMxfp8Static, activation=kMxfp8Dynamic), ctx, None
+
+    # NVFP4 family (W4A4 / W4A16).
+    ctx = CkptCtx(group_size=subcfg.group_size)
+    if algo == "NVFP4":
+        # W4A4: static fp4 weight + dynamic fp4 activation (has a static global
+        # input scale). alpha = weight_gs * input_gs.
+        return QuantSpec(weight=kNvfp4Static, activation=kNvfp4Dynamic), ctx, None
+    if algo == "W4A16_NVFP4":
+        # W4A16: fp4 weight, no activation quant (-> Marlin). _DROP_INPUT_SCALE
+        # is a no-op for genuine exports; keeps legacy input_scale ckpts loading.
+        return QuantSpec(weight=kNvfp4Static, activation=None), ctx, _DROP_INPUT_SCALE
+    raise NotImplementedError(f"resolve: unsupported ModelOpt linear algo {algo!r}")
+
+
+# Bespoke-method escape hatch. Almost every ModelOpt linear format is a
+# (weight, activation) QuantKey pair handled by the generic ModelOptLinearMethod
+# (optionally + a FormatScheme), so this stays empty. A format that genuinely
+# cannot be expressed that way — a fundamentally different create/process/apply
+# lifecycle — registers its own LinearMethodBase here, keyed by algo:
+#
+#     LINEAR_METHOD_BUILDERS["FOO"] = lambda cfg, prefix: ModelOptFooLinearMethod(cfg)
+#
+# Keep the ModelOpt* class-name prefix and decorate the class with
+# @register_weight_loader_v2_supported_method if it uses BasevLLMParameter
+# params. Also add the algo to the owning config's quant_method validation.
+LINEAR_METHOD_BUILDERS: dict[str, Callable[..., LinearMethodBase]] = {}
+
+
+def build_linear_method(config, algo: str, prefix: str) -> LinearMethodBase:
+    """Construct the linear method for ``algo``.
+
+    Returns a bespoke method if one is registered in ``LINEAR_METHOD_BUILDERS``,
+    else the generic ``ModelOptLinearMethod`` built from ``resolve(algo, config,
+    prefix)``. Single indirection point shared by the homogeneous and
+    mixed-precision dispatch, so a new format plugs in without editing either
+    ``get_quant_method``.
+    """
+    builder = LINEAR_METHOD_BUILDERS.get(algo)
+    if builder is not None:
+        return builder(config, prefix)
+    spec, ctx, format_scheme = resolve(algo, config, prefix)
+    return ModelOptLinearMethod(spec, ctx, format_scheme)

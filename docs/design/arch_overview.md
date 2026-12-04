@@ -51,9 +51,9 @@ More API details can be found in the [Offline Inference](../api/README.md#offlin
 
 The code for the `LLM` class can be found in [vllm/entrypoints/llm.py](../../vllm/entrypoints/llm.py).
 
-### OpenAI-Compatible API Server
+### Online Serving
 
-The second primary interface to vLLM is via its OpenAI-compatible API server.
+The second primary interface to vLLM is via its online server.
 This server can be started using the `vllm serve` command.
 
 ```bash
@@ -62,21 +62,126 @@ vllm serve <model>
 
 The code for the `vllm` CLI can be found in [vllm/entrypoints/cli/main.py](../../vllm/entrypoints/cli/main.py).
 
-Sometimes you may see the API server entrypoint used directly instead of via the
-`vllm` CLI command. For example:
+More details on the API server can be found in the [Online Serving](../serving/online_serving/README.md) document.
 
-```bash
-python -m vllm.entrypoints.openai.api_server --model <model>
-```
+## V1 Process Architecture
 
-!!! warning
+vLLM V1 uses a multi-process architecture to separate concerns and maximize throughput. Understanding this architecture is important for properly sizing CPU resources in your deployment. The key processes are:
 
-    `python -m vllm.entrypoints.openai.api_server` is deprecated
-    and may become unsupported in a future release.
+### API Server Process
 
-That code can be found in [vllm/entrypoints/openai/api_server.py](../../vllm/entrypoints/openai/api_server.py).
+The API server process handles HTTP requests (e.g., the OpenAI-compatible API), performs input processing (tokenization, multi-modal data loading), and streams results back to clients. It communicates with the engine core process(es) via ZMQ sockets.
 
-More details on the API server can be found in the [OpenAI-Compatible Server](../serving/openai_compatible_server.md) document.
+By default, there is **1 API server process**, but when data parallelism is used, the API server count automatically scales to match the data parallel size. This can also be manually configured with the `--api-server-count` flag. Each API server connects to **all** engine cores via ZMQ in a many-to-many topology, enabling any API server to route requests to any engine core. Each API server process uses multiple CPU threads for media loading (controlled by `VLLM_MEDIA_LOADING_THREAD_COUNT`, default 8).
+
+The code can be found in [vllm/entrypoints/launchers/api_server](../../vllm/entrypoints/launchers/api_server) and [vllm/v1/utils.py](../../vllm/v1/utils.py).
+
+### Engine Core Process
+
+The engine core process runs the scheduler, manages KV cache, and coordinates model execution across GPU workers. It runs a busy loop that continuously schedules requests and dispatches work to the GPU workers.
+
+There is **1 engine core process per data parallel rank**. For example, with `--data-parallel-size 4`, there are 4 engine core processes.
+
+The code can be found in [vllm/v1/engine/core.py](../../vllm/v1/engine/core.py) and [vllm/v1/engine/utils.py](../../vllm/v1/engine/utils.py).
+
+### GPU Worker Processes
+
+Each GPU is managed by a dedicated worker process. The worker process loads model weights, executes forward passes, and manages GPU memory. Workers communicate with the engine core process that owns them.
+
+There is **1 worker process per GPU**. The total number of GPU worker processes equals `tensor_parallel_size x pipeline_parallel_size` per engine core.
+
+The code can be found in [vllm/v1/executor/multiproc_executor.py](../../vllm/v1/executor/multiproc_executor.py) and [vllm/v1/worker/gpu_worker.py](../../vllm/v1/worker/gpu_worker.py).
+
+### DP Coordinator Process (conditional)
+
+When using data parallelism (`--data-parallel-size > 1`), an additional coordinator process manages load balancing across DP ranks and coordinates synchronized forward passes for MoE models.
+
+There is **1 DP coordinator process** (only when data parallelism is enabled).
+
+The code can be found in [vllm/v1/engine/coordinator.py](../../vllm/v1/engine/coordinator.py).
+
+### Process Count Summary
+
+For a deployment with `N` GPUs, `TP` tensor parallel size, `DP` data parallel size, and `A` API server count:
+
+| Process Type | Count | Notes |
+| - | - | - |
+| API Server | `A` (default `DP`) | Handles HTTP requests and input processing |
+| Engine Core | `DP` (default 1) | Scheduler and KV cache management |
+| GPU Worker | `N` (= `DP x PP x TP`) | One per GPU, executes model forward passes |
+| DP Coordinator | 1 if `DP > 1`, else 0 | Load balancing across DP ranks |
+| **Total** | **`A + DP + N` (+ 1 if DP > 1)** | |
+
+For example, a typical single-node deployment with 4 GPUs (`vllm serve -tp=4`) has:
+
+- 1 API server + 1 engine core + 4 GPU workers = **6 processes**
+
+<figure markdown="1">
+![V1 Process Architecture - TP=4](../assets/design/arch_overview/v1_process_architecture_tp4.png)
+</figure>
+
+A data parallel deployment with 8 GPUs (`vllm serve -tp=2 -dp=4`) has:
+
+- 4 API servers + 4 engine cores + 8 GPU workers + 1 DP coordinator = **17 processes**
+
+<figure markdown="1">
+![V1 Process Architecture - TP=2, DP=4](../assets/design/arch_overview/v1_process_architecture_tp2_dp4.png)
+</figure>
+
+For CPU resource sizing recommendations, see
+[CPU Resources for GPU Deployments](../configuration/optimization.md#cpu-resources-for-gpu-deployments).
+
+## Scheduler
+
+The scheduler runs inside the **Engine Core Process** and decides which
+requests execute each step. The code can be found in
+[vllm/v1/core/sched/scheduler.py](../../vllm/v1/core/sched/scheduler.py).
+
+The scheduler is **token-budget-based**: each step, it fills a budget of
+`max_num_batched_tokens` across both running and waiting requests. There are no
+separate prefill and decode phases. Each request tracks how many of its tokens
+have been computed, and the scheduler assigns it tokens to close the gap. This
+single loop handles chunked prefill, prefix caching and speculative decoding.
+
+### Scheduling Policies
+
+Two policies are supported via `--scheduling-policy`:
+
+- **FCFS** (default): requests are scheduled first-come, first-served. When
+    the KV cache is exhausted, the last-admitted running request is preempted.
+- **Priority**: requests carry an integer `priority` field. When the KV cache
+    is exhausted, the running request with the lowest priority (highest
+    `priority` value, then latest arrival time) is preempted.
+
+### Preemption
+
+When a request cannot be allocated new KV cache blocks, the scheduler
+**preempts** running requests, chosen by the scheduling policy, until enough
+blocks are free:
+
+1. The preempted request's KV cache blocks are freed.
+2. Its progress is reset and it returns to the waiting queue. Under FCFS it
+    goes to the front of the queue; under Priority it is reinserted by
+    `(priority, arrival_time)`.
+3. When re-admitted, it is recomputed rather than swapped back from CPU
+    memory. Prefix caching or a KV connector can restore part of its progress
+    immediately.
+
+For how to reduce preemption, see
+[Preemption](../configuration/optimization.md#preemption).
+
+### Async Scheduling
+
+With async scheduling,
+[vllm/v1/core/sched/async_scheduler.py](../../vllm/v1/core/sched/async_scheduler.py)
+overlaps CPU scheduling with GPU execution: while the GPU executes step *N*,
+the CPU schedules step *N+1*, using placeholders for the tokens that step *N*
+will produce.
+
+If a request is preempted while it still has output in flight, that output is
+normally still delivered when it arrives. It is dropped instead when delivering
+it would be invalid, for example when `reset_prefix_cache` preempts and resumes
+requests within the same step.
 
 ## LLM Engine
 
@@ -111,7 +216,7 @@ incoming requests. The `AsyncLLMEngine` is designed for online serving, where it
 can handle multiple concurrent requests and stream outputs to clients.
 
 The OpenAI-compatible API server uses the `AsyncLLMEngine`. There is also a demo
-API server that serves as a simpler example in [vllm/entrypoints/api_server.py](../../vllm/entrypoints/api_server.py).
+API server that serves as a simpler example in [examples/applications/api_server/server.py](../../examples/applications/api_server/server.py).
 
 The code for `AsyncLLMEngine` can be found in [vllm/engine/async_llm_engine.py](../../vllm/engine/async_llm_engine.py).
 
@@ -141,9 +246,7 @@ configurations affect the class we ultimately get.
 
 The following figure shows the class hierarchy of vLLM:
 
-> <figure markdown="span">
->   ![](../assets/design/hierarchy.png){ align="center" alt="query" width="100%" }
-> </figure>
+![Class Hierarchy](../assets/design/hierarchy.png)
 
 There are several important design choices behind this class hierarchy:
 

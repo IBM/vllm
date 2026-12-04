@@ -12,7 +12,7 @@ from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     batched_moe_align_block_size,
     moe_align_block_size,
 )
-from vllm.utils.math_utils import round_up
+from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.torch_utils import set_random_seed
 
 NUM_TOKENS = [1, 3, 256, 2256, 4096]
@@ -20,6 +20,46 @@ NUM_EXPERTS = [32, 160, 256, 257]
 TOP_KS = [1, 2, 16, 32]
 BLOCK_SIZES = [32, 128]
 set_random_seed(0)
+
+
+@pytest.mark.parametrize("num_experts,num_tokens", [(32, 8), (256, 8), (256, 1024)])
+@pytest.mark.parametrize("use_expert_map", [False, True])
+def test_moe_align_scatter_masks_invalid_routes(
+    num_experts, num_tokens, use_expert_map
+):
+    topk_ids = torch.arange(num_tokens * 4, device="cuda").reshape(-1, 4)
+    topk_ids %= num_experts
+    topk_ids[0] = torch.tensor([-1, num_experts, 0, 1], device="cuda")
+    expert_map = None
+    valid = (topk_ids >= 0) & (topk_ids < num_experts)
+    if use_expert_map:
+        expert_map = torch.full((num_experts,), -1, dtype=torch.int32, device="cuda")
+        expert_map[::2] = torch.arange(
+            num_experts // 2, device="cuda", dtype=torch.int32
+        )
+        valid &= topk_ids % 2 == 0
+
+    sorted_ids, expert_ids, num_padded, scatter_idx = moe_align_block_size(
+        topk_ids,
+        32,
+        num_experts,
+        expert_map,
+        ignore_invalid_experts=True,
+        return_scatter_idx=True,
+    )
+    expected = torch.arange(topk_ids.numel(), device="cuda", dtype=torch.int32)
+    expected[~valid.flatten()] = -1
+    torch.testing.assert_close(scatter_idx, expected[:, None])
+    active_sorted = sorted_ids[: num_padded.item()]
+    active_sorted = active_sorted[active_sorted < topk_ids.numel()]
+    torch.testing.assert_close(active_sorted.sort().values, expected[expected >= 0])
+
+    baseline = moe_align_block_size(
+        topk_ids, 32, num_experts, expert_map, ignore_invalid_experts=True
+    )
+    assert len(baseline) == 3
+    torch.testing.assert_close(num_padded, baseline[2])
+    torch.testing.assert_close(expert_ids, baseline[1])
 
 
 def _group_tokens_by_expert(
@@ -54,8 +94,7 @@ def _verify_expert_level_sorting(
     valid_length: int,
     total_tokens: int,
 ):
-    """
-    Verify that actual_sorted_ids follows the correct expert-level sorting.
+    """Verify that actual_sorted_ids follows the correct expert-level sorting.
     The kerne limplementation may or may not preserve original token order
     in topk_ids in the final sorted_ids however this does not impact quality.
     """
@@ -96,8 +135,7 @@ def torch_moe_align_block_size(
     expert_map: torch.Tensor | None = None,
     pad_sorted_ids: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """
-    Golden torch implementation of moe_align_block_size.
+    """Golden torch implementation of moe_align_block_size.
 
     This function aligns the token distribution across experts to be compatible
     with block size for matrix multiplication by sorting tokens by expert and
@@ -142,7 +180,9 @@ def torch_moe_align_block_size(
         device=topk_ids.device,
     )
     max_num_blocks = (max_num_tokens_padded + block_size - 1) // block_size
-    expert_ids = torch.zeros(max_num_blocks, dtype=torch.int32, device=topk_ids.device)
+    expert_ids = torch.full(
+        (max_num_blocks,), -1, dtype=torch.int32, device=topk_ids.device
+    )
 
     current_pos = 0
     current_block = 0
@@ -179,6 +219,15 @@ def torch_moe_align_block_size(
     return sorted_token_ids, expert_ids, num_tokens_post_pad
 
 
+def test_moe_align_block_size_rejects_noncontiguous_topk_ids():
+    wide_topk_ids = torch.arange(16, device="cuda", dtype=torch.int32).reshape(2, 8) % 4
+    topk_ids = wide_topk_ids[:, :4]
+    assert not topk_ids.is_contiguous()
+
+    with pytest.raises(RuntimeError, match="topk_ids must be contiguous"):
+        moe_align_block_size(topk_ids, block_size=4, num_experts=4)
+
+
 @pytest.mark.parametrize("m", NUM_TOKENS)
 @pytest.mark.parametrize("topk", TOP_KS)
 @pytest.mark.parametrize("num_experts", NUM_EXPERTS)
@@ -187,7 +236,7 @@ def torch_moe_align_block_size(
 def test_moe_align_block_size(
     m: int, topk: int, num_experts: int, block_size: int, pad_sorted_ids: bool
 ):
-    """Test moe_align_block_size without expert mapping"""
+    """Test moe_align_block_size without expert mapping."""
     topk_ids = torch.zeros((m, topk), device="cuda", dtype=torch.int32)
     for i in range(m):
         experts = torch.randperm(num_experts, device="cuda")[:topk]
@@ -234,28 +283,40 @@ def test_moe_align_block_size(
     assert len(valid_tokens) == total_tokens, (
         f"Should have exactly {total_tokens} valid tokens, got {len(valid_tokens)}"
     )
-    assert (actual_expert_ids >= 0).all() and (actual_expert_ids < num_experts).all(), (
-        "expert_ids should contain valid expert indices"
-    )
+    actual_num_blocks = cdiv(int(actual_num_tokens.item()), block_size)
+    assert (actual_expert_ids[:actual_num_blocks] >= 0).all() and (
+        actual_expert_ids[:actual_num_blocks] < num_experts
+    ).all(), "expert_ids should contain valid expert indices"
 
 
 @pytest.mark.parametrize("m", [16, 32, 2048])
 @pytest.mark.parametrize("topk", [2, 4])
 @pytest.mark.parametrize("num_experts", [8, 64])
 @pytest.mark.parametrize("block_size", [64])
+@pytest.mark.parametrize("mask_inactive_experts", [False, True])
 def test_moe_align_block_size_with_expert_map(
-    m: int, topk: int, num_experts: int, block_size: int
+    m: int,
+    topk: int,
+    num_experts: int,
+    block_size: int,
+    mask_inactive_experts: bool,
 ):
-    """Test moe_align_block_size with expert mapping (EP scenario)"""
-    topk_ids = torch.zeros((m, topk), device="cuda", dtype=torch.int32)
-    for i in range(m):
-        experts = torch.randperm(num_experts, device="cuda")[:topk]
-        topk_ids[i] = experts
-
+    """Test moe_align_block_size with expert mapping (EP scenario)."""
     expert_map = torch.full((num_experts,), -1, device="cuda", dtype=torch.int32)
     local_experts = list(range(0, num_experts, 2))
     for i, expert_id in enumerate(local_experts):
         expert_map[expert_id] = i
+
+    topk_ids = torch.empty((m, topk), device="cuda", dtype=torch.int32)
+    for i in range(m):
+        experts = torch.randperm(num_experts, device="cuda")[:topk]
+        for k in range(topk):
+            topk_ids[i, k] = (
+                experts[k]
+                if (experts[k] in local_experts) or not mask_inactive_experts
+                else -1
+            )
+    topk_ids[0, 0] = -1
 
     actual_sorted_ids, actual_expert_ids, actual_num_tokens = moe_align_block_size(
         topk_ids=topk_ids,
@@ -315,13 +376,15 @@ def test_moe_align_block_size_deterministic():
 
 @pytest.mark.parametrize("max_tokens_per_batch", [13, 16, 512])
 @pytest.mark.parametrize("num_experts", [8, 16, 32, 64])
-@pytest.mark.parametrize("block_size", [8, 16, 32, 64])
-@pytest.mark.parametrize("simulate_empty_batches", [False, True])
+@pytest.mark.parametrize("block_size", [8, 16, 32, 48, 64])
+@pytest.mark.parametrize(
+    "token_distribution", ["random", "alternating_empty", "skewed"]
+)
 def test_batched_moe_align_block_size(
     max_tokens_per_batch: int,
     num_experts: int,
     block_size: int,
-    simulate_empty_batches: bool,
+    token_distribution: str,
 ):
     def ref_outputs(
         expert_num_tokens: torch.Tensor,
@@ -334,7 +397,7 @@ def test_batched_moe_align_block_size(
         ref_expert_ids = torch.empty((Msum // block_size,), dtype=torch.int32)
         ref_num_tokens_post_pad = torch.empty((1,), dtype=torch.int32)
 
-        # Intialize
+        # Initialize
         sentinel = E * max_tokens_per_batch
         ref_sorted_ids.fill_(sentinel)
         ref_expert_ids.fill_(-1)
@@ -370,15 +433,17 @@ def test_batched_moe_align_block_size(
     # Compute expert_num_tokens
     expert_num_tokens = torch.randint(
         low=0,
-        high=max_tokens_per_batch,
+        high=max_tokens_per_batch + 1,
         size=(num_experts,),
         device="cpu",
         dtype=torch.int32,
     )
-    if simulate_empty_batches:
-        # mark half the batches to have 0 tokens
-        zero_batches = torch.randperm(num_experts)[: num_experts // 2]
-        expert_num_tokens[zero_batches] = 0
+    if token_distribution == "alternating_empty":
+        expert_num_tokens[::2] = 0
+    elif token_distribution == "skewed":
+        expert_num_tokens.zero_()
+        expert_num_tokens[0] = max_tokens_per_batch
+        expert_num_tokens[-1] = 1
 
     # ref outputs
     ref_sorted_ids, ref_expert_ids, ref_num_tokens_post_pad = ref_outputs(

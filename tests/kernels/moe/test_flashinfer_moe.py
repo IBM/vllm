@@ -13,21 +13,24 @@ from tests.kernels.utils import torch_moe
 from vllm import _custom_ops as ops
 from vllm.config import ParallelConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.fused_moe import fused_topk
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.all2all_utils import (
+    maybe_make_prepare_finalize,
+)
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEParallelConfig,
+    FusedMoEQuantConfig,
     RoutingMethodType,
 )
-from vllm.model_executor.layers.fused_moe.flashinfer_cutlass_moe import (
+from vllm.model_executor.layers.fused_moe.experts.flashinfer_cutlass_moe import (
     FlashInferExperts,
     is_valid_flashinfer_cutlass_fused_moe,
 )
-from vllm.model_executor.layers.fused_moe.modular_kernel import FusedMoEModularKernel
-from vllm.model_executor.layers.fused_moe.prepare_finalize import (
-    MoEPrepareAndFinalizeNoEP,
-)
+from vllm.model_executor.layers.fused_moe.modular_kernel import FusedMoEKernel
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import has_flashinfer_cutlass_fused_moe
+from vllm.utils.math_utils import next_power_of_2
 from vllm.utils.torch_utils import set_random_seed
 
 if not has_flashinfer_cutlass_fused_moe() or not current_platform.has_device_capability(
@@ -50,11 +53,79 @@ MNK_FACTORS = [
 ]
 
 
+@pytest.mark.parametrize(
+    "activation",
+    [MoEActivation.SWIGLUOAI, MoEActivation.SWIGLUOAI_UNINTERLEAVE],
+)
+def test_flashinfer_swigluoai_params_are_forwarded(activation, monkeypatch):
+    from flashinfer.fused_moe.core import ActivationType
+
+    moe_config = FusedMoEConfig(
+        num_experts=2,
+        experts_per_token=1,
+        hidden_dim=128,
+        intermediate_size=128,
+        num_local_experts=2,
+        num_logical_experts=2,
+        activation=activation,
+        device="cuda",
+        moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+        in_dtype=torch.bfloat16,
+        routing_method=RoutingMethodType.TopK,
+    )
+    quant_config = FusedMoEQuantConfig.make(
+        gemm1_alpha=1.702,
+        gemm1_beta=1.0,
+        gemm1_clamp_limit=7.0,
+    )
+    experts = FlashInferExperts(moe_config=moe_config, quant_config=quant_config)
+
+    call_args = {}
+
+    def fake_flashinfer_cutlass_fused_moe(**kwargs):
+        call_args.update(kwargs)
+
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.fused_moe.experts."
+        "flashinfer_cutlass_moe.flashinfer_cutlass_fused_moe",
+        fake_flashinfer_cutlass_fused_moe,
+    )
+    experts.apply(
+        output=torch.empty((1, 128), device="cuda", dtype=torch.bfloat16),
+        hidden_states=torch.empty((1, 128), device="cuda", dtype=torch.bfloat16),
+        w1=torch.empty((2, 256, 128), device="cuda", dtype=torch.bfloat16),
+        w2=torch.empty((2, 128, 128), device="cuda", dtype=torch.bfloat16),
+        topk_weights=torch.ones((1, 1), device="cuda", dtype=torch.float32),
+        topk_ids=torch.zeros((1, 1), device="cuda", dtype=torch.int64),
+        activation=activation,
+        global_num_experts=2,
+        expert_map=None,
+        a1q_scale=None,
+        a2_scale=None,
+        workspace13=None,
+        workspace2=None,
+        expert_tokens_meta=None,
+        apply_router_weight_on_input=False,
+    )
+
+    assert experts._supports_activation(activation)
+    assert call_args["activation_type"] == ActivationType.Swiglu
+    for name, value in (
+        ("swiglu_alpha", 1.702),
+        ("swiglu_beta", 1.0),
+        ("swiglu_limit", 7.0),
+    ):
+        torch.testing.assert_close(
+            call_args[name],
+            torch.full((2,), value, device="cuda", dtype=torch.float32),
+        )
+
+
 @pytest.mark.parametrize("m,n,k", MNK_FACTORS)
 @pytest.mark.parametrize("e", [40, 64, 256])
 @pytest.mark.parametrize("topk", [1, 6, 8])
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
-@pytest.mark.parametrize("activation", ["silu_and_mul", "relu2"])
+@pytest.mark.parametrize("activation", [MoEActivation.SILU, MoEActivation.RELU2_NO_MUL])
 @torch.inference_mode()
 def test_flashinfer_fp4_moe_no_graph(
     m: int,
@@ -63,7 +134,7 @@ def test_flashinfer_fp4_moe_no_graph(
     e: int,
     topk: int,
     dtype: torch.dtype,
-    activation: str,
+    activation: MoEActivation,
     workspace_init,
 ):
     set_random_seed(7)
@@ -73,7 +144,7 @@ def test_flashinfer_fp4_moe_no_graph(
         a = torch.randn((m, k), device="cuda", dtype=dtype) / 10
 
         quant_blocksize = 16
-        is_gated_act = activation == "silu_and_mul"
+        is_gated_act = activation.is_gated
 
         w1_q, w2_q, quant_config = make_test_quant_config(
             e,
@@ -95,35 +166,37 @@ def test_flashinfer_fp4_moe_no_graph(
             num_experts=e,
             experts_per_token=topk,
             hidden_dim=k,
-            intermediate_size_per_partition=n,
+            intermediate_size=n,
             num_local_experts=e,
+            num_logical_experts=e,
             activation=activation,
             device="cuda",
             moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
             in_dtype=dtype,
-            is_act_and_mul=is_gated_act,
             routing_method=RoutingMethodType.TopK,
+            max_num_tokens=next_power_of_2(m),
         )
 
-        flashinfer_experts = FusedMoEModularKernel(
-            MoEPrepareAndFinalizeNoEP(
-                defer_input_quant=FlashInferExperts.expects_unquantized_inputs(
-                    moe_config=moe_config,
-                    quant_config=quant_config,
-                )
+        flashinfer_experts = FusedMoEKernel(
+            maybe_make_prepare_finalize(
+                moe=moe_config,
+                quant_config=quant_config,
+                allow_new_interface=True,
+                use_monolithic=False,
             ),
             FlashInferExperts(moe_config=moe_config, quant_config=quant_config),
         )
 
-        fi_activation = {"silu_and_mul": "silu", "relu2": "relu2_no_mul"}[activation]
-
-        flashinfer_output = flashinfer_experts(
+        flashinfer_output = flashinfer_experts.apply(
             hidden_states=a,
             w1=w1_q,
             w2=w2_q,
             topk_weights=topk_weights,
             topk_ids=topk_ids,
-            activation=fi_activation,
+            activation=activation,
+            global_num_experts=e,
+            expert_map=None,
+            apply_router_weight_on_input=False,
         )
 
         # Reference check:
@@ -146,6 +219,10 @@ def test_flashinfer_fp4_moe_no_graph(
         )
         w2_d = torch.empty((e, k, n), device="cuda", dtype=dtype)
 
+        assert quant_config.w1_scale is not None
+        assert quant_config.w2_scale is not None
+        assert quant_config.g1_alphas is not None
+        assert quant_config.g2_alphas is not None
         for idx in range(0, e):
             w1_d[idx] = dequantize_nvfp4_to_dtype(
                 w1_q[idx],

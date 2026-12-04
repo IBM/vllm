@@ -93,8 +93,7 @@ def results_to_json(latency, throughput, serving):
 
 
 def get_size_with_unit(bytes, suffix="B"):
-    """
-    Scale bytes to its proper format
+    """Scale bytes to its proper format
     e.g:
         1253656 => '1.20MB'
         1253656678 => '1.17GB'
@@ -393,7 +392,7 @@ if __name__ == "__main__":
     with open(results_folder / md_file, "w") as f:
         results = read_markdown(
             "../.buildkite/performance-benchmarks/"
-            + "performance-benchmarks-descriptions.md"
+            "performance-benchmarks-descriptions.md"
         )
         results = results.format(
             latency_tests_markdown_table=latency_md_table,

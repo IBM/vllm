@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""
-Contains helpers that are applied to collections.
+"""Contains helpers that are applied to collections.
 
 This is similar in concept to the `collections` module.
 """
 
+import math
 from collections import defaultdict
 from collections.abc import Callable, Generator, Hashable, Iterable, Mapping, Sequence
-from typing import Generic, Literal, TypeVar
+from typing import Generic, Literal, TypeVar, assert_never, overload
 
-from typing_extensions import TypeIs, assert_never, overload
+from typing_extensions import TypeIs
 
 T = TypeVar("T")
 
@@ -19,8 +19,7 @@ _V = TypeVar("_V")
 
 
 class LazyDict(Mapping[str, _V], Generic[_V]):
-    """
-    Evaluates dictionary items only when they are accessed.
+    """Evaluates dictionary items only when they are accessed.
 
     Adapted from: https://stackoverflow.com/a/47212782/5082708
     """
@@ -51,12 +50,6 @@ def as_list(maybe_list: Iterable[T]) -> list[T]:
     return maybe_list if isinstance(maybe_list, list) else list(maybe_list)
 
 
-def as_iter(obj: T | Iterable[T]) -> Iterable[T]:
-    if isinstance(obj, str) or not isinstance(obj, Iterable):
-        return [obj]  # type: ignore[list-item]
-    return obj
-
-
 def is_list_of(
     value: object,
     typ: type[T] | tuple[type[T], ...],
@@ -72,6 +65,13 @@ def is_list_of(
         return all(isinstance(v, typ) for v in value)
 
     assert_never(check)
+
+
+def is_list_of_numbers(value: object) -> bool:
+    """Check every item is an int or finite float, excluding booleans."""
+    return isinstance(value, list) and all(
+        type(v) is int or (type(v) is float and math.isfinite(v)) for v in value
+    )
 
 
 @overload
@@ -114,8 +114,7 @@ def flatten_2d_lists(lists: Iterable[Iterable[T]]) -> list[T]:
 
 
 def full_groupby(values: Iterable[_V], *, key: Callable[[_V], _K]):
-    """
-    Unlike [`itertools.groupby`][], groups are not broken by
+    """Unlike [`itertools.groupby`][], groups are not broken by
     non-contiguous data.
     """
     groups = defaultdict[_K, list[_V]](list)
@@ -124,17 +123,3 @@ def full_groupby(values: Iterable[_V], *, key: Callable[[_V], _K]):
         groups[key(value)].append(value)
 
     return groups.items()
-
-
-def swap_dict_values(obj: dict[_K, _V], key1: _K, key2: _K) -> None:
-    """Swap values between two keys."""
-    v1 = obj.get(key1)
-    v2 = obj.get(key2)
-    if v1 is not None:
-        obj[key2] = v1
-    else:
-        obj.pop(key2, None)
-    if v2 is not None:
-        obj[key1] = v2
-    else:
-        obj.pop(key1, None)
