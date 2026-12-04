@@ -59,6 +59,13 @@ def register_api_routers(
 
         register_generate_api_routers(app)
 
+        if envs.VLLM_V1_SPANS_ENABLED:
+            from vllm.entrypoints.openai.spans.api_router import (
+                attach_router as spans_attach_router,
+            )
+
+            spans_attach_router(app)
+
         from vllm.entrypoints.serve.elastic_ep.api_router import (
             attach_router as elastic_ep_attach_router,
         )

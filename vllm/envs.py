@@ -357,6 +357,12 @@ if TYPE_CHECKING:
     VLLM_USE_SPINLOOP_EXT: bool = False
     VLLM_SKIP_VERSION_SUFFIX: bool = False
 
+    # spans (block-attention) vars
+    VLLM_V1_SPANS_ENABLED: bool = False
+    VLLM_V1_SPANS_DEBUG: bool = False
+    VLLM_V1_SPANS_TOKEN_PLUS: int = -1
+    VLLM_V1_SPANS_TOKEN_CROSS: int = -1
+
 
 def get_default_cache_root():
     return os.getenv(
@@ -2420,6 +2426,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_REQUEST_BODY_LOG_LEVEL": lambda: os.getenv(
         "VLLM_REQUEST_BODY_LOG_LEVEL", "DEBUG"
     ).upper(),
+    # whether to enable block-attention (span detection, fan-in, repositioning)
+    "VLLM_V1_SPANS_ENABLED": lambda: (
+        os.environ.get("VLLM_V1_SPANS_ENABLED", "False") == "True"
+    ),
+    # whether to print details pertaining to the block-attention implementation
+    "VLLM_V1_SPANS_DEBUG": lambda: (
+        os.environ.get("VLLM_V1_SPANS_DEBUG", "False") == "True"
+    ),
+    # for block-attention, the token that will be used in order to
+    # indicate the beginning of a span (needed for it to work)
+    "VLLM_V1_SPANS_TOKEN_PLUS": lambda: int(
+        os.environ.get("VLLM_V1_SPANS_TOKEN_PLUS", "-1")
+    ),
+    # for block-attention, a token that signals the beginning of a
+    # span which needs to depend on all previous tokens
+    "VLLM_V1_SPANS_TOKEN_CROSS": lambda: int(
+        os.environ.get("VLLM_V1_SPANS_TOKEN_CROSS", "-1")
+    ),
 }
 
 

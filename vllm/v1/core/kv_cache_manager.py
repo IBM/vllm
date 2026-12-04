@@ -165,6 +165,7 @@ class KVCacheManager:
         # potential configs we could expose in the future.
         self.prefix_cache_stats = PrefixCacheStats() if log_stats else None
 
+        self.hash_block_size = hash_block_size
         self.coordinator = get_kv_cache_coordinator(
             kv_cache_config=kv_cache_config,
             max_model_len=self.max_model_len,
@@ -327,6 +328,15 @@ class KVCacheManager:
                 request.block_hashes, max_cache_hit_length
             )
         )
+        if len(request.block_hashes) > 0:
+            # spnl: cache hit rate logging (parsed by spnl; keep format stable)
+            requested = len(request.block_hashes) * self.hash_block_size
+            print(
+                f"vLLMCacheHitRate "
+                f"{100 * (num_new_computed_tokens / requested):.2f}% "
+                f"computed={num_new_computed_tokens} requested={requested}",
+                flush=True,
+            )
 
         # When kv_cache_report_mode is "full", emit BlockStored events
         # for the reused prefix cache blocks so that external consumers

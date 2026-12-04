@@ -44,6 +44,7 @@ from vllm.v1.attention.ops.triton_unified_attention import (
     MAX_3D_QUERY_LEN,
     unified_attention,
 )
+from vllm.v1.attention.spans import get_spans_cos_sin_cache
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVQuantMode,
@@ -696,6 +697,8 @@ class TritonAttentionImpl(AttentionImpl):
         softmax_segm_expsum = attn_metadata.softmax_segm_expsum
 
         mm_prefix_range_tensor = attn_metadata.mm_prefix_range_tensor
+        # Spans: keys are cached unrotated; RoPE is fused into the kernel.
+        cos_sin_cache = get_spans_cos_sin_cache(layer)
 
         unified_attention(
             q=query[:num_actual_tokens],
@@ -724,6 +727,7 @@ class TritonAttentionImpl(AttentionImpl):
             sinks=self.sinks,
             output_scale=output_scale,
             mm_prefix_range=mm_prefix_range_tensor,
+            cos_sin_cache=cos_sin_cache,
             rswa_prefix_lens=attn_metadata.rswa_prefix_lens,
             rswa_window=attn_metadata.rswa_window,
             kv_quant_mode=self._kv_quant_mode,

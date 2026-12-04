@@ -19,6 +19,13 @@ For events, please visit [vllm.ai/events](https://vllm.ai/events) to join us.
 
 ---
 
+## What is the purpose of this fork?
+
+This is a fork of vLLM which we are using to develop support for *span semantics*.
+Enable it with `VLLM_V1_SPANS_ENABLED=True` (see `vllm/v1/attention/spans.py` and
+`examples/offline_inference/spans/spans.py`). The `/v1/query/execute` endpoint
+additionally requires `pip install 'spnl>=0.21.0'`.
+
 ## About
 
 vLLM is a fast and easy-to-use library for LLM inference and serving.

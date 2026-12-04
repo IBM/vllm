@@ -292,6 +292,64 @@ def _store_output_td(
 
 
 @triton.jit
+def _apply_rope_to_k_tile(
+    K,  # (HEAD_SIZE_PADDED, TILE_SIZE), already cast to the compute dtype
+    Q,
+    key_cache_ptr,
+    cos_sin_cache_ptr,
+    physical_block_idx,  # (TILE_SIZE,) int64
+    kv_head_idx,
+    seq_offset,  # (TILE_SIZE,) key positions within the sequence
+    offs_d,  # (HEAD_SIZE_PADDED,)
+    dim_mask,
+    tile_mask,
+    k_scale,
+    stride_k_cache_0,
+    stride_k_cache_1,
+    stride_k_cache_2,
+    stride_k_cache_3,
+    stride_cs_cache_0,
+    BLOCK_SIZE: tl.constexpr,
+    HEAD_SIZE: tl.constexpr,
+    KV_QUANT_MODE: tl.constexpr,
+):
+    """Neox-style RoPE on a K tile, at the key's position in the sequence.
+
+    rot[d] = K[d] * cos[d % half] - K[d + half] * sin[d % half]   (d <  half)
+    rot[d] = K[d] * cos[d % half] + K[d - half] * sin[d % half]   (d >= half)
+    """
+    HALF: tl.constexpr = HEAD_SIZE // 2
+    first_half = offs_d < HALF
+    partner_d = tl.where(first_half, offs_d + HALF, offs_d - HALF)
+    rot_d = tl.where(first_half, offs_d, offs_d - HALF)
+    mask = dim_mask[:, None] & tile_mask[None, :]
+
+    # Partner K tile: same keys, dims swapped across the two halves. The
+    # per-(token, head) scales, if any, are applied to S later and commute with
+    # this per-token linear map.
+    k_partner_offset = (
+        physical_block_idx[None, :] * stride_k_cache_0
+        + kv_head_idx * stride_k_cache_2
+        + partner_d[:, None] * stride_k_cache_3
+        + (seq_offset % BLOCK_SIZE)[None, :] * stride_k_cache_1
+    )
+    K_partner = tl.load(key_cache_ptr + k_partner_offset, mask=mask, other=0.0)
+    K_partner = _cast_kv_tile(K_partner, Q, k_scale, KV_QUANT_MODE)
+
+    cs_row = seq_offset.to(tl.int64)[None, :] * stride_cs_cache_0
+    cos = tl.load(cos_sin_cache_ptr + cs_row + rot_d[:, None], mask=mask, other=0.0).to(
+        tl.float32
+    )
+    sin = tl.load(
+        cos_sin_cache_ptr + cs_row + HALF + rot_d[:, None], mask=mask, other=0.0
+    ).to(tl.float32)
+    sign = tl.where(first_half, -1.0, 1.0)[:, None]
+
+    K_rot = K.to(tl.float32) * cos + sign * K_partner.to(tl.float32) * sin
+    return K_rot.to(K.dtype)
+
+
+@triton.jit
 def kernel_unified_attention(
     # Output destination for the 2D path.  In 3D mode per-segment partials
     # go to the ``segm_*`` tensors (see bottom of signature) and
@@ -405,12 +463,25 @@ def kernel_unified_attention(
     # instead of letting them override it. Default False preserves the
     # original (causal AND SW) OR mm_prefix behavior for all other models.
     MM_PREFIX_CLAMP_SW: tl.constexpr = False,
+    # Spans: keys are cached unrotated; apply neox-style RoPE to each K tile
+    # at its current sequence position. ``cos_sin_cache`` is
+    # [max_position, HEAD_SIZE] with cos in the first half, sin in the second.
+    FUSE_ROPE: tl.constexpr = False,
+    cos_sin_cache_ptr=None,
+    stride_cs_cache_0: int | None = None,
 ):
     # Per-(token, head) scale caches: used iff KV_QUANT_MODE in {2, 3}.
     USE_PER_TOKEN_HEAD_SCALES: tl.constexpr = (KV_QUANT_MODE >= 2) and (
         KV_QUANT_MODE <= 3
     )
     USE_FP8_Q_DESCALE: tl.constexpr = KV_QUANT_MODE == 1 and Q_IS_FP8
+
+    if FUSE_ROPE:
+        tl.static_assert(not USE_TD, "FUSE_ROPE does not support USE_TD")
+        tl.static_assert(HEAD_SIZE % 2 == 0, "FUSE_ROPE requires even HEAD_SIZE")
+        tl.static_assert(
+            not USE_FP8_Q_DESCALE, "FUSE_ROPE does not support an FP8 query"
+        )
 
     if USE_TD:
         tl.static_assert(
@@ -612,6 +683,29 @@ def kernel_unified_attention(
             )
         K = _cast_kv_tile(K_load, Q, k_scale, KV_QUANT_MODE)
         V = _cast_kv_tile(V_load, Q, v_scale, KV_QUANT_MODE)
+
+        if FUSE_ROPE:
+            K = _apply_rope_to_k_tile(
+                K,
+                Q,
+                key_cache_ptr,
+                cos_sin_cache_ptr,
+                physical_block_idx,
+                kv_head_idx,
+                seq_offset,
+                offs_d,
+                dim_mask,
+                tile_mask,
+                k_scale,
+                stride_k_cache_0,
+                stride_k_cache_1,
+                stride_k_cache_2,
+                stride_k_cache_3,
+                stride_cs_cache_0,
+                BLOCK_SIZE,
+                HEAD_SIZE,
+                KV_QUANT_MODE,
+            )
 
         # Per-(token, head) scales for INT8 / FP8 per-token-head modes.
         if USE_PER_TOKEN_HEAD_SCALES:
@@ -987,7 +1081,23 @@ def unified_attention(
     # Gemma4: clamp mm_prefix bidirectional ranges by the sliding window.
     # Default False keeps the original behavior for every other model.
     mm_prefix_clamp_sliding_window: bool = False,
+    # Spans: rotary cos/sin cache [max_position, head_size]. When given, keys
+    # are assumed to be cached unrotated and RoPE is applied in-kernel.
+    cos_sin_cache: torch.Tensor | None = None,
 ):
+    fuse_rope = cos_sin_cache is not None
+    cs_stride_0: int | None = None
+    if cos_sin_cache is not None:
+        assert kv_quant_mode != KVQuantMode.INT4_PER_TOKEN_HEAD, (
+            "Spans (fused K RoPE) does not support INT4 KV cache"
+        )
+        assert not use_td, "Spans (fused K RoPE) does not support use_td"
+        assert cos_sin_cache.shape[-1] == q.shape[-1], (
+            "Spans requires rotary_dim == head_size"
+        )
+        assert cos_sin_cache.stride(-1) == 1
+        cs_stride_0 = cos_sin_cache.stride(0)
+
     # Resolve causal: bool or per-seq tensor.
     use_per_seq_causal = isinstance(causal, torch.Tensor)
     use_causal = bool(causal) if not use_per_seq_causal else True
@@ -1468,6 +1578,9 @@ def unified_attention(
         USE_TD=use_td,
         USE_TD_QO=use_td_qo,
         MM_PREFIX_CLAMP_SW=mm_prefix_clamp_sliding_window,
+        FUSE_ROPE=fuse_rope,
+        cos_sin_cache_ptr=cos_sin_cache,
+        stride_cs_cache_0=cs_stride_0,
         **launch_kwargs,
     )
 

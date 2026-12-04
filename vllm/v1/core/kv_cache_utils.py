@@ -727,10 +727,42 @@ def hash_block_tokens(
     if not parent_block_hash:
         parent_block_hash = NONE_HASH
 
+    if envs.VLLM_V1_SPANS_ENABLED:
+        if envs.VLLM_V1_SPANS_TOKEN_PLUS == -1:
+            raise ValueError(
+                "[SPANS -> kv_cache_utils]: span separator token undefined! "
+                "Set VLLM_V1_SPANS_TOKEN_PLUS."
+            )
+        # if a block starts with the span separator token, then its hash
+        # should be independent of previous tokens
+        if curr_block_token_ids[0] == envs.VLLM_V1_SPANS_TOKEN_PLUS:
+            if envs.VLLM_V1_SPANS_DEBUG:
+                print(
+                    "[SPANS -> kv_cache_utils] detected span separator token "
+                    f"{envs.VLLM_V1_SPANS_TOKEN_PLUS} -> enable fan-in"
+                )
+            parent_block_hash = NONE_HASH
+
     curr_block_token_ids_tuple = tuple(curr_block_token_ids)
     return BlockHash(
         hash_function((parent_block_hash, curr_block_token_ids_tuple, extra_keys))
     )
+
+
+def recompute_token_handler(
+    block_first_token: int,
+    tokens_up_to_block: Sequence[int],
+    extra_keys: tuple[Any, ...] | None,
+) -> tuple[Any, ...] | None:
+    """For spans: a block starting with VLLM_V1_SPANS_TOKEN_CROSS gets the
+    preceding tokens folded into its extra keys."""
+    if (
+        envs.VLLM_V1_SPANS_ENABLED
+        and block_first_token == envs.VLLM_V1_SPANS_TOKEN_CROSS
+    ):
+        tok_tuple = tuple(tokens_up_to_block)
+        extra_keys = (*extra_keys, tok_tuple) if extra_keys else tok_tuple
+    return extra_keys
 
 
 def resolve_dcp_kv_block_size(spec: KVCacheSpec, dcp_world_size: int) -> int:
@@ -1020,6 +1052,11 @@ def get_request_block_hasher(
             # Compute the hash of the current block.
             block_tokens = token_slice(
                 request._all_token_ids, start_token_idx, end_token_idx
+            )
+            # NOTE: ported as-is from the IBM fork; `block_tokens[:start_token_idx]`
+            # slices the current block, not the request prefix.
+            extra_keys = recompute_token_handler(
+                block_tokens[0], block_tokens[:start_token_idx], extra_keys
             )
             block_hash = hash_block_tokens(
                 caching_hash_fn, prev_block_hash_value, block_tokens, extra_keys

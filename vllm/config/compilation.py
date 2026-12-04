@@ -335,6 +335,22 @@ class PassConfig:
                     "Fusion enabled but reshape elimination disabled. "
                     "RMSNorm + padding fusion might not work"
                 )
+        if envs.VLLM_V1_SPANS_ENABLED:
+            # Spans caches keys unrotated and applies RoPE inside the attention
+            # kernel, so any fusion that rotates keys before the cache write
+            # would double-rotate them.
+            for name in (
+                "enable_qk_norm_rope_fusion",
+                "fuse_rope_kvcache",
+                "fuse_qk_norm_rope_kvcache",
+            ):
+                if getattr(self, name):
+                    logger.warning_once(
+                        "%s is incompatible with VLLM_V1_SPANS_ENABLED and "
+                        "will be disabled.",
+                        name,
+                    )
+                    setattr(self, name, False)
         if self.enable_qk_norm_rope_fusion and not (
             current_platform.is_cuda_alike() or current_platform.is_xpu()
         ):

@@ -4,6 +4,7 @@
 
 import torch
 
+import vllm.envs as envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.model_executor.custom_op import CustomOp
 
@@ -185,8 +186,10 @@ class RotaryEmbedding(RotaryEmbeddingBase):
         )
         query = torch.cat((query_rot, query_pass), dim=-1).reshape(query_shape)
 
-        # key may be None in some cases, e.g. cross-layer KV sharing
-        if key is not None:
+        # key may be None in some cases, e.g. cross-layer KV sharing.
+        # With spans enabled, keys are cached unrotated and RoPE is applied
+        # to them inside the attention kernel.
+        if key is not None and not envs.VLLM_V1_SPANS_ENABLED:
             key_shape = key.shape
             key = key.view(num_tokens, -1, head_size)
             key_rot = key[..., :rotary_dim]
@@ -224,11 +227,14 @@ class RotaryEmbedding(RotaryEmbeddingBase):
         query: torch.Tensor,
         key: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        # With spans enabled, keys are cached unrotated (see forward_static).
+        key_for_rope = None if envs.VLLM_V1_SPANS_ENABLED else key
+
         if self.use_flashinfer:
             torch.ops.vllm.flashinfer_rotary_embedding(
                 positions,
                 query,
-                key,
+                key_for_rope,
                 self.head_size,
                 self.cos_sin_cache,
                 self.is_neox_style,
@@ -244,7 +250,7 @@ class RotaryEmbedding(RotaryEmbeddingBase):
         ops.rotary_embedding(
             positions,
             query,
-            key,
+            key_for_rope,
             self.head_size,
             cos_sin_cache,
             self.is_neox_style,

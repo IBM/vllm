@@ -151,6 +151,12 @@ def _get_backend_priorities(
                 *sparse_tail,
             ]
     else:
+        import vllm.envs as envs
+
+        # Spans (block-attention) applies RoPE to keys inside the Triton
+        # unified-attention kernel, so it requires the Triton backend.
+        if envs.VLLM_V1_SPANS_ENABLED:
+            return [AttentionBackendEnum.TRITON_ATTN]
         # SM100f defaults to FlashInfer for TRTLLM causal attention, but its non-causal
         # cutlass path (used for dflash attention) is known to have problems.
         # So prefer FlashAttention when non-causal on SM100f.
