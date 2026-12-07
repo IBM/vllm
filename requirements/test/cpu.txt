@@ -4,14 +4,6 @@ abi3info==2025.11.29 \
     --hash=sha256:75343a1d3eb662db4e20fe057fcd7bfc5b66e25aa6abf9cf5e90f70014151ebe \
     --hash=sha256:dd96754872211f96ed6955d47e725bdc579e581dd1705d581923270f825d1318
     # via torch-abi-audit
-absl-py==2.1.0 \
-    --hash=sha256:526a04eadab8b4ee719ce68f204172ead1027549089702d99b9059f129ff1308 \
-    --hash=sha256:7820790efbb316739cde8b4e19357243fc3608a152024288513dd968d7d959ff
-    # via rouge-score
-accelerate==1.13.0 \
-    --hash=sha256:cf1a3efb96c18f7b152eb0fa7490f3710b19c3f395699358f08decca2b8b62e0 \
-    --hash=sha256:d631b4e0f5b3de4aff2d7e9e6857d164810dfc3237d54d017f075122d057b236
-    # via peft
 aiohappyeyeballs==2.6.1 \
     --hash=sha256:c3f9d0113123803ccadfdf3f0faa505bc78e6a72d1cc4806cbd719826e943558 \
     --hash=sha256:f349ba8f4b75cb25c99c5c2d84e997e485204d2902a9597802b0371f09331fb8
@@ -181,10 +173,7 @@ aiohttp==3.14.5 \
     # via
     #   -r requirements/test/../common.txt
     #   aiohttp-cors
-    #   datasets
-    #   fsspec
     #   gpt-oss
-    #   lm-eval
     #   ray
 aiohttp-cors==0.8.1 \
     --hash=sha256:3180cf304c5c712d626b9162b195b1db7ddf976a2a25172b35bb2448b890a80d \
@@ -672,10 +661,6 @@ cffi==2.0.0 \
     # via
     #   cryptography
     #   soundfile
-chardet==5.2.0 \
-    --hash=sha256:1b3b6ff479a8c414bc3fa2c0852995695c4a026dcd6d0633b2dd092ca39c1cf7 \
-    --hash=sha256:e1cf59446890a00105fe7b7912492ea04b6e6f06d4b742b2c788469e34c82970
-    # via mbstrdecoder
 charset-normalizer==3.4.0 \
     --hash=sha256:0099d79bdfcf5c1f0c2c72f91516702ebf8b0b8ddd8905f97a8aecf49712c621 \
     --hash=sha256:0713f3adb9d03d49d365b70b84775d0a0d18e4ab08d12bc46baa6132ba78aaf6 \
@@ -897,9 +882,7 @@ cohere-melody==0.14.0 \
 colorama==0.4.6 \
     --hash=sha256:08695f5cb7ed6e0531a20572697297273c47b8cae5a63ffc6d6ed5c201be6e44 \
     --hash=sha256:4f1d9991f5acc0ca119f9d443620b77f9d6b33703e51011c16baf57afb285fc6
-    # via
-    #   perceptron
-    #   sacrebleu
+    # via perceptron
 colorful==0.5.6 \
     --hash=sha256:b56d5c01db1dac4898308ea889edcb113fbee3e6ec5df4bacffd61d5241b5b8d \
     --hash=sha256:eab8c1c809f5025ad2b5238a50bd691e26850da8cac8f90d660ede6ea1af9f1e
@@ -1222,19 +1205,11 @@ datamodel-code-generator==0.86.0 \
     --hash=sha256:1834ba0e84307dfed625eeacfbb07d790ede01a3adf5414a1c9947c5b9139078 \
     --hash=sha256:1a3d6f0a14a33e334b4251d04e67b0b6ef05c96d4625fb99bd09d716e30ea084
     # via -r requirements/test/cuda.in
-dataproperty==1.0.1 \
-    --hash=sha256:0b8b07d4fb6453fcf975b53d35dea41f3cfd69c9d79b5010c3cf224ff0407a7a \
-    --hash=sha256:723e5729fa6e885e127a771a983ee1e0e34bb141aca4ffe1f0bfa7cde34650a4
-    # via
-    #   pytablewriter
-    #   tabledata
-datasets==3.3.0 \
-    --hash=sha256:22312d09626f8fc3aa0a237b0c164997f5903bddd4c4c9e27dbaf563754c681b \
-    --hash=sha256:54c607b06f6eaa1572e21e200d2870d89d50e3bcc622dc2021a53a6ce4f684c2
+datasets==5.2.0 \
+    --hash=sha256:4be9e2882caaf5db13eadc39e93f3da2a995187b99acebac1595bf6c58dfa927 \
+    --hash=sha256:f4290d4704dfbc99631a578b56912d66b22def53d3f61d246f6ccc129675490e
     # via
     #   -r requirements/test/cuda.in
-    #   evaluate
-    #   lm-eval
     #   mteb
 decorator==5.1.1 \
     --hash=sha256:637996211036b6385ef91435e4fae22989472f9d571faba8927ba8253acbc330 \
@@ -1265,8 +1240,6 @@ dill==0.3.8 \
     # via
     #   datasets
     #   depyf
-    #   evaluate
-    #   lm-eval
     #   multiprocess
 distlib==0.4.4 \
     --hash=sha256:ca4175b4ac7f71223cc30ed7248c45d2b38c2439d8ee6e498ab67ed63cf3508d \
@@ -1320,10 +1293,6 @@ et-xmlfile==2.0.0 \
     --hash=sha256:7a91720bc756843502c3b7504c77b8fe44217c85c537d85037f0f536151b2caa \
     --hash=sha256:dab3f4764309081ce75662649be815c4c9081e88f0837825f90fd28317d4da54
     # via openpyxl
-evaluate==0.4.3 \
-    --hash=sha256:3a5700cf83aabee9549264e1e5666f116367c61dbd4d38352015e859a5e2098d \
-    --hash=sha256:47d8770bdea76e2c2ed0d40189273027d1a41ccea861bcc7ba12d30ec5d1e517
-    # via lm-eval
 fastapi==0.136.3 \
     --hash=sha256:3d2a69bdf04b7e9f3afa292c3bc7a98816bbfafa10bc9b45f3f3700d2f761620 \
     --hash=sha256:e487fae93ad408e6f47641ee4dfe389864fd7bec92e547ea8498fc13f43e83ab
@@ -1596,9 +1565,9 @@ fastsafetensors==0.3.3 \
     --hash=sha256:e3386834e1595834124cfbb23e05a732cb1b4fb5f98562375c1806f14fe1d677 \
     --hash=sha256:f969b2c818942748ff1bc619e6d575a7a7156a7d488d4c41779fba8c4e1891dc
     # via -r requirements/test/cuda.in
-filelock==4.2.6 \
-    --hash=sha256:ee7af8ede36dcaf12e1016d9f7c3a63ecd5497d46f85dab21b8c779b8f944e97 \
-    --hash=sha256:fd7d4fca497bf3e3d0945a13261f8e684f2aef12ce7cf76aef26e13bf7388b88
+filelock==4.3.3 \
+    --hash=sha256:91d2427a74e2a5e78a1c94fc348dc8803b5f3f64dc5d6e6bab10bad29278650f \
+    --hash=sha256:a03c1dac54ffe24bd0e8478b37aa19d8f89186a9ccc90e2acac88ad809deb3b3
     # via
     #   -r requirements/test/../common.txt
     #   blobfile
@@ -1807,12 +1776,12 @@ frozenlist==1.5.0 \
     # via
     #   aiohttp
     #   aiosignal
-fsspec==2024.12.0 \
-    --hash=sha256:670700c977ed2fb51e0d9f9253177ed20cbde4a3e5c0283cc5385b5870c8533f \
-    --hash=sha256:b520aed47ad9804237ff878b504267a3b0b441e97508bd6d2d8774e3db85cee2
+fsspec==2026.9.0 \
+    --hash=sha256:0f08147951c8cb31d844c3547d631053b127863b60be04cf06e121333ee0e2fe \
+    --hash=sha256:8dd6e646e99ea382bd85f97a45e6b526a442d79423a7dc673f1e2756d05fcb5f
     # via
+    #   -r requirements/test/cuda.in
     #   datasets
-    #   evaluate
     #   fastparquet
     #   huggingface-hub
     #   torch
@@ -2263,11 +2232,8 @@ huggingface-hub==2.4.0 \
     --hash=sha256:42ecfd93ede47bdd333daebbf66a32d7bfe2e18752754fe4d2d4f98a0179d801
     # via
     #   -r requirements/test/../common.txt
-    #   accelerate
     #   datasets
-    #   evaluate
     #   open-clip-torch
-    #   peft
     #   segmentation-models-pytorch
     #   sentence-transformers
     #   timm
@@ -2453,7 +2419,6 @@ jinja2==3.1.6 \
     #   fastapi
     #   genai-perf
     #   gpt-oss
-    #   lm-eval
     #   torch
 jiter==0.15.0 \
     --hash=sha256:01a8222cf05ab1128e239421156c207949808acaaea2bdfd33130ae666786e86 \
@@ -2872,10 +2837,6 @@ llvmlite==0.47.0 \
     --hash=sha256:f9d118bc1dd7623e0e65ca9ac485ec6dd543c3b77bc9928ddc45ebd34e1e30a7 \
     --hash=sha256:fa1cbd800edd3b20bc141521f7fd45a6185a5b84109aa6855134e81397ffe72b
     # via numba
-lm-eval==0.4.12 \
-    --hash=sha256:02971ff68284dd14cfa7fce9310a58452c4162e8d413ba96aa7988a0ff9352ef \
-    --hash=sha256:45938d7c8024d5eee5c8a0da36abe7cc09c252413c577cf81666f0fcd28b4345
-    # via -r requirements/test/cuda.in
 lm-format-enforcer==0.11.3 \
     --hash=sha256:cf586350875def1ae7a8fba84fcbbfc8371424b6c9d05c1fcba70aa233fbf06f \
     --hash=sha256:e68081c108719cce284a9bcc889709b26ffb085a1945b5eba3a12cfa96d528da
@@ -3065,7 +3026,6 @@ lxml==6.1.3 \
     #   -r requirements/test/cuda.in
     #   blobfile
     #   gpt-oss
-    #   sacrebleu
 mako==1.4.3 \
     --hash=sha256:723296007c870bfd6b3f0c3230dba7198096e5269297ebf5e4eff9e7ffa39d4f \
     --hash=sha256:cd6537fe88d5fec315c55c2f8529bc4ce7a9a352ad7db3eeaa6a66e2dd4ec37a
@@ -3184,13 +3144,6 @@ matplotlib==3.9.2 \
     --hash=sha256:f6ee45bc4245533111ced13f1f2cace1e7f89d1c793390392a80c139d6cf0e6c \
     --hash=sha256:f7c0410f181a531ec4e93bbc27692f2c71a15c2da16766f5ba9761e7ae518413
     # via -r requirements/test/cuda.in
-mbstrdecoder==1.1.3 \
-    --hash=sha256:d66c1ed3f2dc4e7c5d87cd44a75be10bc5af4250f95b38bbaedd7851308ce938 \
-    --hash=sha256:dcfd2c759322eb44fe193a9e0b1b86c5b87f3ec5ea8e1bb43b3e9ae423f1e8fe
-    # via
-    #   dataproperty
-    #   pytablewriter
-    #   typepy
 mcp==2.3.0 \
     --hash=sha256:8b147a50441cf059dc88c684e0aeed3687f0aa0f39c6cde7b90330effd2b34d8 \
     --hash=sha256:dd0c44c089d16453e8ae31a3877a0054d7a2314caaa81f5e0541b9b1734b2377
@@ -3213,10 +3166,6 @@ model-hosting-container-standards==0.1.16 \
     --hash=sha256:47f4f65713120bc3a69feb022981a38db9e557aedf88dbd72077f20588caa12b \
     --hash=sha256:d34589633900e53c3ee5f7c78280a7cf7e4f6532c35e763341a262fc85cbe84a
     # via -r requirements/test/../common.txt
-more-itertools==10.5.0 \
-    --hash=sha256:037b0d3203ce90cca8ab1defbbdac29d5f993fc20131f3664dc8d6acfa872aef \
-    --hash=sha256:5482bfef7849c25dc3c6dd53a6173ae4795da2a41a80faea6700d9f5846c5da6
-    # via lm-eval
 mpmath==1.3.0 \
     --hash=sha256:7a28eb2a9774d00c7bc92411c19a89209d5da7c4c9a9e227be8330a23a25b91f \
     --hash=sha256:a0b2b9fe80bbcd81a6647ff13108738cfb482d481d826cc0e02f5b35e5c88d2c
@@ -3571,9 +3520,7 @@ multiprocess==0.70.16 \
     --hash=sha256:d951bed82c8f73929ac82c61f01a7b5ce8f3e5ef40f5b52553b4f547ce2b08ec \
     --hash=sha256:e7b9d0f307cd9bd50851afaac0dba2cb6c44449efff697df7c7645f7d3f2be3a \
     --hash=sha256:fc0544c531920dde3b00c29863377f87e1632601092ea2daca74e4beb40faa2e
-    # via
-    #   datasets
-    #   evaluate
+    # via datasets
 mypy-extensions==1.0.0 \
     --hash=sha256:4392f6c0eb8a5668a69e23d168ffa70f0be9ccfd32b5cc2d26a34ae5b844552d \
     --hash=sha256:75dbf8955dc00442a438fc4d0666508a9a97b6bd41aa2f0ffe9d2f2725af0782
@@ -3608,9 +3555,7 @@ ninja==1.13.0 \
 nltk==3.10.4 \
     --hash=sha256:44679f4e9220abfd496d2c8cdb22f8425ccbe557604f9aa5cacb1c44003dabc1 \
     --hash=sha256:769ba5413f265b7d3e87cd163cc28efa01e29eeef8bb6080bc907949d9fcfb51
-    # via
-    #   -r requirements/test/cuda.in
-    #   rouge-score
+    # via -r requirements/test/cuda.in
 num2words==0.5.14 \
     --hash=sha256:1c8e5b00142fc2966fd8d685001e36c4a9911e070d1b120e1beb721fa1edb33d \
     --hash=sha256:b066ec18e56b6616a3b38086b5747daafbaa8868b226a36127e0451c0cf379c6
@@ -3702,7 +3647,6 @@ numpy==2.2.6 \
     --hash=sha256:fee4236c876c4e8369388054d02d0e9bb84821feb1a64dd59e137e6511a551f8
     # via
     #   -r requirements/test/../common.txt
-    #   accelerate
     #   albumentations
     #   bm25s
     #   contourpy
@@ -3710,14 +3654,12 @@ numpy==2.2.6 \
     #   decord
     #   einx
     #   encodec
-    #   evaluate
     #   fastparquet
     #   genai-perf
     #   gpt-oss
     #   imagehash
     #   imageio
     #   librosa
-    #   lm-eval
     #   matplotlib
     #   mistral-common
     #   mteb
@@ -3726,12 +3668,9 @@ numpy==2.2.6 \
     #   optuna
     #   pandas
     #   patsy
-    #   peft
     #   perceptron
     #   pywavelets
-    #   rouge-score
     #   runai-model-streamer
-    #   sacrebleu
     #   scikit-image
     #   scikit-learn
     #   scipy
@@ -3995,17 +3934,14 @@ packaging==26.3 \
     --hash=sha256:94edc256424af38762eb31306eed28beb9f0efc50a8837492c9d6fd6004aed79 \
     --hash=sha256:d7193f7c8e4e93f444fde0262bf90af30e16fa0ad0ad44cb553c87339b23cd1c
     # via
-    #   accelerate
     #   black
     #   datasets
-    #   evaluate
     #   fastparquet
     #   huggingface-hub
     #   lazy-loader
     #   lm-format-enforcer
     #   matplotlib
     #   optuna
-    #   peft
     #   plotly
     #   pooch
     #   pytest
@@ -4014,7 +3950,6 @@ packaging==26.3 \
     #   scikit-image
     #   statsmodels
     #   transformers
-    #   typepy
     #   virtualenv
 pandas==2.2.3 \
     --hash=sha256:062309c1b9ea12a50e8ce661145c6aab431b1e99530d3cd60640e255778bd43a \
@@ -4061,7 +3996,6 @@ pandas==2.2.3 \
     --hash=sha256:fffb8ae78d8af97f849404f21411c95062db1496aeb3e56f146f0355c9989319
     # via
     #   datasets
-    #   evaluate
     #   fastparquet
     #   genai-perf
     #   gpt-oss
@@ -4074,18 +4008,10 @@ pathspec==1.1.1 \
     --hash=sha256:17db5ecd524104a120e173814c90367a96a98d07c45b2e10c2f3919fff91bf5a \
     --hash=sha256:a00ce642f577bf7f473932318056212bc4f8bfdf53128c78bbd5af0b9b20b189
     # via black
-pathvalidate==3.2.1 \
-    --hash=sha256:9a6255eb8f63c9e2135b9be97a5ce08f10230128c4ae7b3e935378b82b22c4c9 \
-    --hash=sha256:f5d07b1e2374187040612a1fcd2bcb2919f8db180df254c9581bb90bf903377d
-    # via pytablewriter
 patsy==1.0.1 \
     --hash=sha256:751fb38f9e97e62312e921a1954b81e1bb2bcda4f5eeabaf94db251ee791509c \
     --hash=sha256:e786a9391eec818c054e359b737bbce692f051aee4c661f4141cc88fb459c0c4
     # via statsmodels
-peft==0.21.1 \
-    --hash=sha256:6b99d659a33acc17295c0838f1e58267337b8c30ac9aef0c8f2d48364d3f24e2 \
-    --hash=sha256:95f239f84da1919a6d0c64c4049650a6a79804e3a87c78f35c597da771e31f68
-    # via -r requirements/test/cuda.in
 perceptron==0.1.4 \
     --hash=sha256:62fd190efb74925e2cc33c0cd38761e19959be3bdb7b24fbf9e3386d6961f690 \
     --hash=sha256:f490a6df6c15167e91e1a528601cae98ce99a30991cf792f9ef83ebc15d335c4
@@ -4221,10 +4147,6 @@ pooch==1.8.2 \
     --hash=sha256:3529a57096f7198778a5ceefd5ac3ef0e4d06a6ddaf9fc2d609b806f25302c47 \
     --hash=sha256:76561f0de68a01da4df6af38e9955c4c9d1a5c90da73f7e40276a5728ec83d10
     # via librosa
-portalocker==2.10.1 \
-    --hash=sha256:53a5984ebc86a025552264b459b46a2086e269b21823cb572f8f28ee759e45bf \
-    --hash=sha256:ef1bf844e878ab08aee7e40184156e1151f228f103aa5c6bd0724cc330960f8f
-    # via sacrebleu
 pqdm==0.2.0 \
     --hash=sha256:0da33a22ebee349a047abf8ef7fd00d85403638101d5e374b421a74188231b62 \
     --hash=sha256:d99d01fe498d327b440ebfe08c14c84e0dc9ecce6172ef9a31f96bb1aaf4e9e3
@@ -4427,8 +4349,6 @@ psutil==6.1.0 \
     --hash=sha256:ff34df86226c0227c52f38b919213157588a678d049688eded74c76c8ba4a5d0
     # via
     #   -r requirements/test/../common.txt
-    #   accelerate
-    #   peft
     #   tensorizer
 py==1.11.0 \
     --hash=sha256:51c75c4126074b472f746a24399ad32f6053d1b34b68d2fa41e558e6f4a98719 \
@@ -5037,10 +4957,6 @@ pystemmer==3.0.0 \
     --hash=sha256:f8f6ac3d031776d4512e7feb0f4411b43dacda3de91c24c418d2cff7e4e2db82 \
     --hash=sha256:fb5f68508790a149b7b759e8dc44b3809086712e166f1ebc95196a82c4af3328
     # via mteb
-pytablewriter==1.2.0 \
-    --hash=sha256:0204a4bb684a22140d640f2599f09e137bcdc18b3dd49426f4a555016e246b46 \
-    --hash=sha256:4a30e2bb4bf5bc1069b1d2b2bc41947577c4517ab0875b23a5b194d296f543d8
-    # via lm-eval
 pytest==9.1.0 \
     --hash=sha256:41dd9148c08072446394cefd3d79701701335a9f4cae69ba92e39f6c7f5c061c \
     --hash=sha256:8ebb0e7888bdf2bdfc602ec51f8f62d50200af37356c74e503c79a94f5c81f32
@@ -5092,7 +5008,6 @@ python-dateutil==2.9.0.post0 \
     #   jupyter-client
     #   matplotlib
     #   pandas
-    #   typepy
 python-discovery==1.6.1 \
     --hash=sha256:cf87d3627dfb4412437fdd5b13eae402607722998d21567993aedbc59b23c15e \
     --hash=sha256:d43fcdef879fe795352bd13ccf8d185ba5a9f86f36cfcd00529f596e737442b3
@@ -5282,9 +5197,7 @@ pytrec-eval-terrier==0.5.7 \
 pytz==2024.2 \
     --hash=sha256:2aa355083c50a0f93fa581709deac0c9ad65cca8a9e9beac660adcbd493c798a \
     --hash=sha256:31c7c1817eb7fae7ca4b8c7ee50c72f93aa2dd863de768e1ef4245d426aa0725
-    # via
-    #   pandas
-    #   typepy
+    # via pandas
 pywavelets==1.9.0 \
     --hash=sha256:07b26526db2476974581274c43a9c2447c917418c6bd03c8d305ad2a5cd9fac3 \
     --hash=sha256:08076eb9a182ddc6054ac86868fb71df6267c341635036dc63d20bdbacd9ad7e \
@@ -5392,7 +5305,6 @@ pyyaml==6.0.2 \
     --hash=sha256:ff3824dc5261f50c9b0dfb3be22b4567a6f938ccce4587b38952d85fd9e9afe4
     # via
     #   -r requirements/test/../common.txt
-    #   accelerate
     #   albumentations
     #   datamodel-code-generator
     #   datasets
@@ -5400,7 +5312,6 @@ pyyaml==6.0.2 \
     #   huggingface-hub
     #   lm-format-enforcer
     #   optuna
-    #   peft
     #   ray
     #   responses
     #   schemathesis
@@ -5743,7 +5654,6 @@ regex==2026.2.28 \
     #   -r requirements/test/../common.txt
     #   nltk
     #   open-clip-torch
-    #   sacrebleu
     #   tiktoken
     #   transformers
 requests==2.34.2 \
@@ -5754,13 +5664,10 @@ requests==2.34.2 \
     #   azure-core
     #   buildkite-test-collector
     #   cohere
-    #   datasets
     #   docker
-    #   evaluate
     #   google-api-core
     #   google-cloud-storage
     #   gpt-oss
-    #   lm-eval
     #   mistral-common
     #   msal
     #   mteb
@@ -5948,9 +5855,6 @@ rignore==0.7.6 \
     --hash=sha256:fe6c41175c36554a4ef0994cd1b4dbd6d73156fca779066456b781707402048e \
     --hash=sha256:ffa86694fec604c613696cb91e43892aa22e1fec5f9870e48f111c603e5ec4e9
     # via fastapi-cloud-cli
-rouge-score==0.1.2 \
-    --hash=sha256:c7d4da2683e68c9abf0135ef915d63a46643666f848e558a1b9f7ead17ff0f04
-    # via lm-eval
 rpds-py==0.20.1 \
     --hash=sha256:02a0629ec053fc013808a85178524e3cb63a61dbc35b22499870194a63578fb9 \
     --hash=sha256:07924c1b938798797d60c6308fa8ad3b3f0201802f82e4a2c41bb3fafb44cc28 \
@@ -6082,10 +5986,6 @@ s3transfer==0.10.3 \
     --hash=sha256:263ed587a5803c6c708d3ce44dc4dfedaab4c1a32e8329bab818933d79ddcf5d \
     --hash=sha256:4f50ed74ab84d474ce614475e0b8d5047ff080810aac5d01ea25231cfc944b0c
     # via boto3
-sacrebleu==2.4.3 \
-    --hash=sha256:a976fd6998d8ced267a722120ec7fc47083c8e9745d8808ccee6424464a0aa31 \
-    --hash=sha256:e734b1e0baeaea6ade0fefc9d23bac3df50bf15775d8b78edc108db63654192a
-    # via lm-eval
 safetensors==0.8.0 \
     --hash=sha256:040070828e36dc8e122178bbbd5830ff9e97920affb84cbe0f46442497bed358 \
     --hash=sha256:096ec1a98435df7beb08853bb5aa9081a84f23d0adc67ed1a0a10550f608373f \
@@ -6106,9 +6006,7 @@ safetensors==0.8.0 \
     --hash=sha256:fd6f3f93c9a0a7cc2788ee63fb763353d4bd2e89b0751bc78fcf7dda00bea774
     # via
     #   -r requirements/test/../common.txt
-    #   accelerate
     #   open-clip-torch
-    #   peft
     #   segmentation-models-pytorch
     #   timm
     #   transformers
@@ -6170,7 +6068,6 @@ scikit-learn==1.5.2 \
     # via
     #   albumentations
     #   librosa
-    #   lm-eval
     #   mteb
     #   sentence-transformers
 scipy==1.13.1 \
@@ -6390,13 +6287,12 @@ setproctitle==1.3.7 \
     --hash=sha256:fe5ca35aeec6dc50cabab9bf2d12fbc9067eede7ff4fe92b8f5b99d92e21263f \
     --hash=sha256:ff3c1c32382fb71a200db8bab3df22f32e6ac7ec3170e92fa5b542cf42eed9a2
     # via -r requirements/test/../common.txt
-setuptools==80.10.2 \
-    --hash=sha256:8b0e9d10c784bf7d262c4e5ec5d4ec94127ce206e8738f29a437945fbc219b70 \
-    --hash=sha256:95b30ddfb717250edb492926c92b5221f7ef3fbcc2b07579bcd4a27da21d0173
+setuptools==84.2.1 \
+    --hash=sha256:3ff8b3b5492a0aa66960f4419365a86b84e013070d4313e4d4a6894f5d64d6bc \
+    --hash=sha256:ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2
     # via
     #   -r requirements/test/../common.txt
     #   model-hosting-container-standards
-    #   pytablewriter
     #   torch
 shellingham==1.5.4 \
     --hash=sha256:7ecfff8f2fd72616f7481040475a65b2bf8af90a56c89140852d1120324e8686 \
@@ -6412,7 +6308,6 @@ six==1.16.0 \
     #   junit-xml
     #   opencensus
     #   python-dateutil
-    #   rouge-score
 smart-open==7.1.0 \
     --hash=sha256:4b8489bb6058196258bafe901730c7db0dcf4f083f316e97269c66f45502055b \
     --hash=sha256:a4f09f84f0f6d3637c6543aca7b5487438877a21360e7368ccf1f704789752ba
@@ -6528,9 +6423,6 @@ sqlalchemy==2.0.41 \
     # via
     #   alembic
     #   optuna
-sqlitedict==2.1.0 \
-    --hash=sha256:03d9cfb96d602996f1d4c2db2856f1224b96a9c431bdd16e78032a72940f9e8c
-    # via lm-eval
 sse-starlette==3.4.5 \
     --hash=sha256:83072538bc211a2f68b7b0422226c4af3e9b62e106e07034664b832ca019842a \
     --hash=sha256:e71bad53323f65573c3864a6c3bd0c1eb6e5f092b2e48082b0c35927d19ca296
@@ -6596,28 +6488,15 @@ sympy==1.13.3 \
     # via
     #   einx
     #   torch
-tabledata==1.3.3 \
-    --hash=sha256:4abad1c996d8607e23b045b44dc0c5f061668f3c37585302c5f6c84c93a89962 \
-    --hash=sha256:c90daaba9a408e4397934b3ff2f6c06797d5289676420bf520c741ad43e6ff91
-    # via pytablewriter
-tabulate==0.9.0 \
-    --hash=sha256:0095b12bf5966de529c0feb1fa08671671b3368eec77d7ef7ab114be2c068b3c \
-    --hash=sha256:024ca478df22e9340661486f85298cff5f6dcdba14f3813e8830015b9ed1948f
-    # via sacrebleu
 tblib==3.1.0 \
     --hash=sha256:06404c2c9f07f66fee2d7d6ad43accc46f9c3361714d9b8426e7f47e595cd652 \
     --hash=sha256:670bb4582578134b3d81a84afa1b016128b429f3d48e6cbbaecc9d15675e984e
     # via -r requirements/test/cuda.in
-tcolorpy==0.1.6 \
-    --hash=sha256:8c15cb3167f30b0a433d72297e9d68667c825bd9e2af41c8dd7dfbd3d7f7e207 \
-    --hash=sha256:8cea0bf5f8cf03f77528a9acfbf312df935573892ba5ea3b2516e61fa54de9a5
-    # via pytablewriter
 tenacity==9.1.2 \
     --hash=sha256:1169d376c297e7de388d18b4481760d478b0e99a777cad3a9c86e556f4b697cb \
     --hash=sha256:f77bf36710d8b73a50b2dd155c97b870017ad21afe6ab300326b0371b3b05138
     # via
     #   gpt-oss
-    #   lm-eval
     #   plotly
     #   schemathesis
 tensorizer==2.10.1 \
@@ -6697,7 +6576,6 @@ tiktoken==0.12.0 \
     # via
     #   -r requirements/test/../common.txt
     #   gpt-oss
-    #   lm-eval
     #   mistral-common
 timm==1.0.30 \
     --hash=sha256:1444a3af7e17fdba5440ac2bcf6e4b728da96dd62289ed9e1bcba31a545f5935 \
@@ -6771,13 +6649,11 @@ torch==2.14.0+cpu \
     --hash=sha256:ff2e3a049e4c6d406d2f87acad9b2907d5052a3fa6d0e658b5f6e48d46bae11b
     # via
     #   -r requirements/test/cuda.in
-    #   accelerate
     #   compressed-tensors
     #   encodec
     #   instanttensor
     #   mteb
     #   open-clip-torch
-    #   peft
     #   runai-model-streamer
     #   segmentation-models-pytorch
     #   sentence-transformers
@@ -6868,34 +6744,66 @@ torchvision==0.29.0+cpu \
     #   open-clip-torch
     #   segmentation-models-pytorch
     #   timm
-tornado==6.5.10 \
-    --hash=sha256:302eb1e0e3e159314eb591920529fdea80acca92df5510a2cec5bbd4f099ec72 \
-    --hash=sha256:37ae8f150cecfdbf747fc4e12f5e9a97ecd8cf1d4cdb3f119e2de84b11196918 \
-    --hash=sha256:4bd192b959f9128fb99b8898148070ba4574c9589b78bce42d1851131fe85828 \
-    --hash=sha256:66aaa3f57d30c6e6becee83ff28055d5930ac724214bde99393eefda83d5e015 \
-    --hash=sha256:69acca6501eed74582b76dbbceee2a91613f54728e3e418346000d7103101676 \
-    --hash=sha256:83e6cf438b106c6b3852d70960967bb1b70c87438050dca0981e4b9aa751a4c1 \
-    --hash=sha256:9261783640e23258694a9ff0795df430a5a7b0a651d3dd53dd0969ad6be16da7 \
-    --hash=sha256:a6b1ccd08c04b4a06fb5aeb381be99de5ad1e5375c1785e31d78c880feb57687 \
-    --hash=sha256:bdf942448169e5336451d0494d7e3d81cfa726d5aa312affdc4682dd62a62f6d \
-    --hash=sha256:ce045d3c298fddd30e89a2777f97039d1b641eb9518ac7b26a4721903539c694
-    # via jupyter-client
+tornado==6.6.2 \
+    --hash=sha256:0360ac2c2f563f66f01d2e065518e80849a3af7ceb81710883b509ef9683e71f \
+    --hash=sha256:0595f2ee0ba829904e1cbd190268acfcd7da5e5c23ecc7eccdfc14db60a595c0 \
+    --hash=sha256:08275ad29a8f10126fbe94bcb718c3c7cd3358828a5d946fd7bd531e9f8e9ff5 \
+    --hash=sha256:09da6d088a8ace14ea16c68ec71341206023f86f136702a4bcf7c8a65487f7d8 \
+    --hash=sha256:0ec44d894b53eff86eeee73f66b21b73333716457f659e3b13a37bd898d275d7 \
+    --hash=sha256:124a0aefb2bdead68484b6098ccf77f6841c2feae5c6f170a3067f60f2d3c41c \
+    --hash=sha256:1adae250cf04a7cbd462dc639bbd5f3b106f9cbf4c852287241f73e33e5e4eed \
+    --hash=sha256:1aeb21483b6f52fd9f289fcd3f14140bb7a49a263b17b60007ebce401f2c642e \
+    --hash=sha256:1bf460d4e639a06fbcb22c888eb1b6a7fa4b36f8e436a04cf6c2d2f5df9cc8d8 \
+    --hash=sha256:1e33a35c0c4add27f741305ba03a8730db5d15d2198c7bb85101843822bd1595 \
+    --hash=sha256:291deea796987c61f18a620b58b830d113d668ab3a6946cdddd87a231abf7877 \
+    --hash=sha256:3318cfc35e26485cf438f9d0f05fa8a90d312a5434a4d4c5780e757f7e7d1482 \
+    --hash=sha256:3df74f221bbd1273b0150dd5425655def9de4f463041a4e3cc1eeb1b1b9b668f \
+    --hash=sha256:4abe6d2fc1f82dfd3df931e107f85a5e17602537d8d118fccd407354318d7025 \
+    --hash=sha256:5fa3f777a5679422e6147a730cc6fec4eb08affc2683716e6e3a297e18b2c4eb \
+    --hash=sha256:6672488ee1eb239cc11f75d62327e1da81bcd9aa4d932db131d80d8c58ee1d51 \
+    --hash=sha256:66dee6089ebe0d38504cd18883539e8d97d86c11b004de976d29da8d5e57af72 \
+    --hash=sha256:6f2276c99b391103c8e28799523160b9684b55f68b1e4e87520a10f193a4fcef \
+    --hash=sha256:71cf065c89e062a6a9ec54fc86d6ab1a2a3e78027488d7f59ba77db0c179af9e \
+    --hash=sha256:75a92a55ef2c0bb5add8d3ed71d41dd11866f8b7c1cf446fc0816190be236a11 \
+    --hash=sha256:81d0adbbeaa7eaa64ebca5b7bfe44ca34a0a65ea84ef4d5a90cb45d85753d9d9 \
+    --hash=sha256:8481f6d416242bf77cc7a5e3c584a4dedf304a313a85535467a4b936ff36d139 \
+    --hash=sha256:8617bca7d0fa1afd8afcb60196835f6b0849557d6a13245e5579dda8b49f7198 \
+    --hash=sha256:87ae85c9862665f111bbaace50c228d8d6d7e02bc42e26a5c363aefbc3c66a18 \
+    --hash=sha256:8a68d73d1026ecd7a7bccb6064211b7bb882a143a5750783ebcd62ac2f6dbd57 \
+    --hash=sha256:98efc7b7a01a940e0089493212e22a8315baad89680956eb09a8c0017d1a4f13 \
+    --hash=sha256:9fcc0090644034f42c101c2c88d0a10c03d98dcfcc69cce79d219a40f9368db0 \
+    --hash=sha256:a45c671e60d7332b5ee722f49b6ae30d343ffb371902b8b56f544676bf2fcaf5 \
+    --hash=sha256:b448816ae3c5c420305a4fcfd9a8607123fa110e938f92d43cdb523166d54708 \
+    --hash=sha256:bc14f0d5dbd6a9ff82227fd453030b88a9845c04e80374609d7a20f93e226519 \
+    --hash=sha256:bc8dc4242867f03fd9bbe7e195903fb3692c62d62dc80f147f3c347668513fb9 \
+    --hash=sha256:be3d8ed2f637466a600f02f0028b81a8ce1311aee6857f7fc04877fe8b58629d \
+    --hash=sha256:c1df9d6fec69771228f74a597e1d06b54828f6270ab67226c3ccbd27b5d6b86f \
+    --hash=sha256:c451c89244ec06b4e5981802383944e628e7d5ed0fbe6299e03fc62faea5b1af \
+    --hash=sha256:cb606c1a5707d776c493381543948fd11bcbb6c862b615cb03900b9ab623ea65 \
+    --hash=sha256:d291f876ef9d74706bcb0256498cdbbec68f3086b376a0e8c7b742dc659170a1 \
+    --hash=sha256:e043010edb64224bac234473eeb4ec912eb2187b56d9c6d1cd8e3e75ee209cae \
+    --hash=sha256:e4c53fad78ae90e690d86b1db9aaf69413112e9bf7d7959284403c9e4817e41f \
+    --hash=sha256:e8b69793d35ed2a4fae44062ef97a48639c48a58a73bc4d2e5f862ca74345a8f \
+    --hash=sha256:eb2b0a62ce05d3aded1d225cdbe5bca754708c0580ac9e7feecda7625bc33507 \
+    --hash=sha256:ee6ed702330fefd09d5b375eaea77a37da9f517c88aade35afacfa8799aa4dd4 \
+    --hash=sha256:f0b42d816d789f022a7fddacac5e9c44cc8b6d454044fc49bf486ac0c19fb796 \
+    --hash=sha256:fb0a1657fecad94aefc7084e0cd870f9495c8dccbc548d463acc20ddc2319cfb
+    # via
+    #   -r requirements/test/cuda.in
+    #   jupyter-client
 tqdm==4.67.3 \
     --hash=sha256:7d825f03f89244ef73f1d4ce193cb1774a8179fd96f31d7e1dcde62092b960bb \
     --hash=sha256:ee1e4c0e59148062281c49d80b25b67771a127c85fc9676d3be5f243206826bf
     # via
     #   -r requirements/test/../common.txt
     #   datasets
-    #   evaluate
     #   gpt-oss
     #   huggingface-hub
-    #   lm-eval
     #   mteb
     #   nltk
     #   open-clip-torch
     #   openai
     #   optuna
-    #   peft
     #   pqdm
     #   segmentation-models-pytorch
     #   sentence-transformers
@@ -6914,7 +6822,6 @@ transformers==5.22.0 \
     #   -r requirements/test/cuda.in
     #   compressed-tensors
     #   genai-perf
-    #   peft
     #   sentence-transformers
     #   transformers-stream-generator
     #   xgrammar
@@ -6950,13 +6857,6 @@ truststore==0.10.4 \
     # via
     #   httpcore2
     #   httpx2
-typepy==1.3.2 \
-    --hash=sha256:b69fd48b9f50cdb3809906eef36b855b3134ff66c8893a4f8580abddb0b39517 \
-    --hash=sha256:d5d1022a424132622993800f1d2cd16cfdb691ac4e3b9c325f0fcb37799db1ae
-    # via
-    #   dataproperty
-    #   pytablewriter
-    #   tabledata
 typer==0.26.8 \
     --hash=sha256:3512ca79ac5c11113414b36e80281b872884477722440691c89d1112e321a49c \
     --hash=sha256:c244a6bd558886fe3f8780efb6bdd28bb9aff005a94eedebaa5cb32926fe2f7e
@@ -6994,7 +6894,6 @@ typing-extensions==4.16.0 \
     #   huggingface-hub
     #   jupyter-client
     #   librosa
-    #   lm-eval
     #   mcp
     #   mcp-types
     #   mteb
@@ -7300,9 +7199,6 @@ werkzeug==3.1.9 \
     # via
     #   -r requirements/test/cuda.in
     #   schemathesis
-word2number==1.1 \
-    --hash=sha256:70e27a5d387f67b04c71fbb7621c05930b19bfd26efd6851e6e0f9969dcde7d0
-    # via lm-eval
 wrapt==1.17.2 \
     --hash=sha256:08e7ce672e35efa54c5024936e559469436f8b8096253404faeb54d2a878416f \
     --hash=sha256:0a6e821770cf99cc586d33833b2ff32faebdbe886bd6322395606cf55153246c \
@@ -7552,9 +7448,7 @@ xxhash==3.5.0 \
     --hash=sha256:fab81ef75003eda96239a23eda4e4543cedc22e34c373edcaf744e721a163986 \
     --hash=sha256:fd1b2281d01723f076df3c8188f43f2472248a6b63118b036e641243656b1b0f \
     --hash=sha256:fe1a92cfbaa0a1253e339ccec42dbe6db262615e52df591b68726ab10338003f
-    # via
-    #   datasets
-    #   evaluate
+    # via datasets
 yarl==1.25.1 \
     --hash=sha256:0136d640dfa9b0523853e411430a99f8a91eca85774c6420285a33b755bc6de3 \
     --hash=sha256:03dd38de09bc213e9a8b29761eec33ee1d5318dac0e49d8af36e4d27830e23a7 \

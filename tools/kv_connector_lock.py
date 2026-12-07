@@ -48,6 +48,7 @@ ALLOWED_UNMET = {
     # Overridden to vLLM's security floors (kv_connectors_cuda.overrides).
     ("lmcache", "opentelemetry-api"),
     ("lmcache", "opentelemetry-exporter-prometheus"),
+    ("lmcache", "setuptools"),
 }
 
 
