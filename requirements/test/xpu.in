@@ -13,9 +13,9 @@ pytest-shard
 # --- Core Tools & Bindings ---
 
 absl-py
-accelerate
-peft>=0.20.0 # required for HF audio LoRA reference tests
-lm_eval[api]>=0.4.12
+# accelerate (removed in IBM fork: CVE-2026-69112, no fix)
+# peft>=0.20.0 # required for HF audio LoRA reference tests (removed in IBM fork: pulls in accelerate, CVE-2026-69112, no fix)
+# lm_eval[api]>=0.4.12 (removed in IBM fork: pulls in sqlitedict, CVE-2024-35515, no fix)
 nltk>=3.10.4 # pin transitive rouge-score/lm-eval dep for known GHSAs
 modelscope<1.38
 runai-model-streamer[s3,gcs,azure]>=0.17.1
@@ -84,3 +84,5 @@ fonttools>=4.60.2
 pygments>=2.20.0
 graphql-core>=3.2.12,<3.3
 dnspython>=2.9.0 # CVE-2026-114605
+fsspec>=2026.6.0 # CVE-2026-104851
+tornado>=6.6.1 # CVE-2026-115927, CVE-2026-116577, CVE-2026-116578, CVE-2026-126347

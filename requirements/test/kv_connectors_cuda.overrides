@@ -3,3 +3,4 @@
 # lists the same pairs.
 opentelemetry-api
 opentelemetry-exporter-prometheus
+setuptools

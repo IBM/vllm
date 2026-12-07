@@ -16,3 +16,4 @@ pydantic
 # For generating argparse docs.
 # Adding requirements here should only be used as a last resort.
 msgspec  # Need for multiple inheritance involving msgspec.Struct
+wcmatch>=11.2 # CVE-2026-132276
