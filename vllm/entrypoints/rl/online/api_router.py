@@ -67,10 +67,10 @@ async def pause_generation(
             content={"error": str(err)},
             status_code=HTTPStatus.BAD_REQUEST.value,
         )
-    except Exception as err:  # pragma: no cover - defensive
+    except Exception:  # pragma: no cover - defensive
         logger.exception("Failed to pause generation")
         return JSONResponse(
-            content={"error": f"Failed to pause generation: {err}"},
+            content={"error": "Failed to pause generation"},
             status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value,
         )
 
@@ -86,10 +86,10 @@ async def resume_generation(raw_request: Request) -> JSONResponse:
             content={"status": "resumed"},
             status_code=HTTPStatus.OK.value,
         )
-    except Exception as err:  # pragma: no cover - defensive
+    except Exception:  # pragma: no cover - defensive
         logger.exception("Failed to resume generation")
         return JSONResponse(
-            content={"error": f"Failed to resume generation: {err}"},
+            content={"error": "Failed to resume generation"},
             status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value,
         )
 
@@ -134,10 +134,10 @@ async def abort_requests(raw_request: Request) -> JSONResponse:
             content={"status": "aborted", "aborted": len(request_ids)},
             status_code=HTTPStatus.OK.value,
         )
-    except Exception as err:  # pragma: no cover - defensive
+    except Exception:  # pragma: no cover - defensive
         logger.exception("Failed to abort requests")
         return JSONResponse(
-            content={"error": f"Failed to abort requests: {err}"},
+            content={"error": "Failed to abort requests"},
             status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value,
         )
 
@@ -149,10 +149,10 @@ async def is_paused(raw_request: Request) -> JSONResponse:
 
     try:
         paused = await engine.is_paused()
-    except Exception as err:  # pragma: no cover - defensive
+    except Exception:  # pragma: no cover - defensive
         logger.exception("Failed to fetch pause status")
         return JSONResponse(
-            content={"error": f"Failed to fetch pause status: {err}"},
+            content={"error": "Failed to fetch pause status"},
             status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value,
         )
 

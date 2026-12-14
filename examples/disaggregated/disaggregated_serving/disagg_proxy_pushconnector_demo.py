@@ -295,12 +295,10 @@ class PushProxy:
         except HTTPException:
             raise
         except Exception:
-            exc_info = sys.exc_info()
-            error_messages = [str(e) for e in exc_info if e]
-            print("Error occurred in disagg push proxy server")
-            print(error_messages)
+            logger.exception("Error occurred in disagg push proxy server")
             return StreamingResponse(
-                content=iter(error_messages), media_type="text/event-stream"
+                content=iter(["Internal server error"]),
+                media_type="text/event-stream",
             )
 
 
