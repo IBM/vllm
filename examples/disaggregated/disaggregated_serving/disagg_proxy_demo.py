@@ -20,7 +20,6 @@ import itertools
 import json
 import logging
 import os
-import sys
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 
@@ -100,7 +99,7 @@ class Proxy:
                 detail="Server configuration error.",
             )
         if x_api_key != expected_api_key:
-            logger.warning("Unauthorized access attempt with API Key: %s", x_api_key)
+            logger.warning("Unauthorized access attempt with an invalid API key")
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Forbidden: Invalid API Key.",
@@ -315,12 +314,10 @@ class Proxy:
             response = StreamingResponse(content=generator)
             return response
         except Exception:
-            exc_info = sys.exc_info()
-            error_messages = [str(e) for e in exc_info if e]
-            print("Error occurred in disagg proxy server")
-            print(error_messages)
+            logger.exception("Error occurred in disagg proxy server")
             return StreamingResponse(
-                content=iter(error_messages), media_type="text/event-stream"
+                content=iter(["Internal server error"]),
+                media_type="text/event-stream",
             )
 
     def remove_instance_endpoint(self, instance_type, instance):
