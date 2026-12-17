@@ -5699,9 +5699,9 @@ ray==2.57.2 \
     --hash=sha256:d908440a0a30422574e157c0eb57a226f9052cad7d849380b0f57693097ca462 \
     --hash=sha256:ffecf531fc8f8229957aae50377dbb937e6c73871d85a924f5b9bb583250f661
     # via -r requirements/test/cuda.in
-redis==5.2.0 \
-    --hash=sha256:0b1087665a771b1ff2e003aa5bdd354f15a70c9e25d5a7dbf9c722c16528a7b0 \
-    --hash=sha256:ae174f2bb3b1bf2b09d54bf3e51fbc1469cf6c10aa03e21141f51969801a7897
+redis==8.2.0 \
+    --hash=sha256:4ff649f10fae5e7e97798fb2a84e84a0a66e98310d75cad2b5a572ce0f9f15a7 \
+    --hash=sha256:58b1493d83ba8f0e3ffe6bd781194ca5c01c91267ae03d29c1087b0b3c7d79c9
     # via tensorizer
 referencing==0.35.1 \
     --hash=sha256:25b42124a6c8b632a425174f24087783efb348a6f1e0008e63cd4466fedf703c \
